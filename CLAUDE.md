@@ -338,7 +338,7 @@ behaved exactly as above.
 
 ## 4. Unit tests
 
-**Keep the whole suite.** 31 Python test files, 471 tests collected (413 without
+**Keep the whole suite.** 31 Python test files, 472 tests collected (414 without
 a database, 58 marked `db`), plus 6 JS files with 75 tests. All green
 *(measured)*. They cost nothing at runtime and are the only safety net for the
 pruning.
@@ -346,10 +346,35 @@ pruning.
 ### 4.1 Running them
 
 ```bash
-python -m pytest -q -m "not db"                      # 413, no database
+python -m pytest -q -m "not db"                      # 414, no database
 SAFETY_TEST_DB=1 python -m pytest -q -m db           # 58, needs live PostGIS
 node --test tests/js/*.test.mjs                      # 75, needs Node 22+
 ```
+
+> **The `db` tests destroy data. Never point them at a loaded database.**
+> They are not read-only and they do not sandbox themselves: they write to the
+> real schema in whatever database `POSTGRES_*` names. `tests/test_retention.py`
+> runs the actual prune against `silver.incident`, and the
+> `test_gold_invariants.py` fixture builds its synthetic city under
+> **`source_id = 'phl'`** — so it overwrites Philadelphia's real silver rows and
+> its `gold.city_snapshot` row.
+>
+> This was learned the expensive way on 2026-11-30: one run of
+> `-m db` against the populated dev database took it from 924,950 incidents to
+> 347,176 — `chi` silver emptied outright (225,702 → 0) and `phl` reduced to the
+> fixture's 400 rows. Recovery was a 12-month re-backfill of both cities from the
+> city portals, because `BRONZE_ROOT` held no snapshots to reprocess from.
+> Chicago is the nastier failure: its `city_snapshot` row survives and keeps
+> advertising its old `incident_count`, so `/api/v1/cities` and `/api/v1/health`
+> look fine while the city serves nothing.
+>
+> Run them against a scratch stack — its own Compose project name, its own
+> volume, its own port — exactly as the 2026-11-24 verification run did. Two
+> further consequences: a `db` run leaves the `phl` snapshot stale afterwards
+> even on a scratch database, and `test_gold_invariants` has two tests
+> (`test_hourly_per_capita_scheme_skipped_without_exposure`,
+> `test_floor_follows_pull_coverage_not_stray_old_dates`) that fail against *any*
+> database already holding real `phl` data — the collision, not a defect.
 
 `requirements-dev.txt` adds only `pytest`; the runtime image deliberately
 excludes it. Inside the container the entrypoint drops to the unprivileged
@@ -479,6 +504,79 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### Build the DSN as keyword/value, not a URL
+
+- **Branch:** `main`, pushed to `origin/main`. Committed first on
+  `prune-for-delivery` as `e8e03b5`, then cherry-picked onto `main`.
+- **Scope:** `safety/config.py`, `tests/test_api_errors.py`,
+  `tests/test_shards.py`, `DEPLOY.md`, `CLAUDE.md`. No schema, ETL or frontend
+  change.
+
+**`prune-for-delivery` is gone, and `main` is now the working branch.** The
+branch was merged as PR #27 (`073cf02`, "Prune for delivery") — a **squash**
+merge, so `448fd1b`, `a6d0891` and `ae8ee8a` are *not* ancestors of `main` even
+though all of their content is. Two things follow for anyone reading the three
+entries below this one: the SHAs they cite exist only in the PR's history on
+GitHub, and the "merge or rebase onto `origin/main` first or `2d5c6d9` is lost"
+warning in the bottom entry is **discharged** — the squash landed on top of
+`2d5c6d9`, so the close-buttons fix is present (verified:
+`git diff ae8ee8a origin/main` is exactly that commit's 17 lines across
+`web/app.js`, `web/index.html` and `web/styles.css`). The branch was then
+deleted locally and on the remote. A local tag `prune-for-delivery-orig` points
+at `e8e03b5` on this machine only; it is the last pointer to the pre-squash
+SHAs and nothing on the remote keeps them.
+
+**The bug.** `Settings.dsn_for` interpolated a `postgresql://` URL, which
+requires the password to be percent-encoded, and `DEPLOY.md` told you to
+generate one with `openssl rand -base64 36` — base64 emits `/` and `+`. An
+unescaped `/` terminates the URL authority, so libpq parsed `user` as the
+**host**, the first half of the password as the **port**, and the rest plus
+`@db:5432/safety` as the **dbname**. It surfaced as `failed to resolve host
+'safety'`, `Servname not supported for ai_socktype`, then
+`PoolTimeout: pool initialization incomplete after 30 sec` and
+`Application startup failed` on a loop — seven restarts, with nothing anywhere
+in the message naming the password. `dsn_for` now returns
+`psycopg.conninfo.make_conninfo(...)`, which quotes every value itself, so no
+character in a password, user or dbname can reshape the DSN.
+
+`DEPLOY.md` now says `openssl rand -hex 32`, which is what `.env.example:7`
+always said. The two documents disagreeing is what produced the bad password.
+
+**Two tests asserted the URL's shape** and had to change with it — both were
+testing the serialisation, not the behaviour:
+`test_api_errors.py` asserted `":x@" in dsn`, and `test_shards.py:144` asserted
+`"@safety-db1-rw:" in dsn`. Both now parse with `conninfo_to_dict` and compare
+fields. Added `test_dsn_survives_url_hostile_password_characters`, which
+round-trips a password containing `/ + = @ : \ '` and a space and checks all
+five fields come back intact — the non-db count goes 413 → 414.
+
+**A second, independent trap, worth knowing before you touch `.env`.** The
+PostGIS image honours `POSTGRES_PASSWORD` **only at `initdb`, on an empty data
+directory**. Editing it and recreating the container does nothing to an existing
+volume — the role keeps its old password and every connection fails
+authentication. That is what had actually broken this instance: `.env` was
+edited 2026-11-25 15:01 and `safety_db` recreated 15:04, but the volume dates
+from 2026-09-04. Fix is `ALTER USER`, now a row in `DEPLOY.md`'s troubleshooting
+table. Symptom to recognise: the frontend still loads and looks alive because
+`web/sw.js` serves the cached shell with no backend behind it, so an
+unauthenticated API reads as an empty database.
+
+**Data lost, and how.** Verifying this, the `-m db` suite was run against the
+populated dev database and destroyed two cities: `chi` silver 225,702 → 0, `phl`
+352,472 → 400 fixture rows, total 924,950 → 347,176. `aus`, `dc`, `lax`, `sea`
+untouched. No bronze snapshots existed in either `/data/bronze` or
+`./data/bronze`, so there was no reprocess path and both cities needed a
+12-month re-backfill from the portals. Section 4.1 now carries this as a
+blockquote warning; the short version is that `test_retention.py` runs the real
+prune and `test_gold_invariants.py` builds its synthetic city under
+`source_id = 'phl'`. Run `db` tests on a scratch stack only.
+
+The two `test_gold_invariants` failures that remain against a database holding
+real `phl` data (`test_hourly_per_capita_scheme_skipped_without_exposure`,
+`test_floor_follows_pull_coverage_not_stray_old_dates`) were confirmed
+pre-existing by stashing this change and re-running: identical failures at
+`HEAD`, 2 failed / 56 passed either way.
 
 ### Rewrite the README against the pruned tree
 

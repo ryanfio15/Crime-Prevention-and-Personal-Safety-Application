@@ -53,7 +53,8 @@ Edit `.env`. One value is mandatory — the stack refuses to start without it:
 POSTGRES_PASSWORD=<a long random string>
 ```
 
-Generate one with `openssl rand -base64 36`. Worth setting at the same time:
+Generate one with `openssl rand -hex 32`, matching `.env.example`. Worth
+setting at the same time:
 
 - `SOCRATA_APP_TOKEN` — free, from https://evergreen.data.socrata.com/signup.
   Optional, but the first backfill of four cities is where the anonymous
@@ -178,6 +179,7 @@ after `OPS_RETRY_COOLDOWN_HOURS` (6).
 | Symptom | Cause |
 |---|---|
 | `POSTGRES_PASSWORD is not set` | `.env` missing or unset. It has no default on purpose. |
+| `password authentication failed` after editing `POSTGRES_PASSWORD` | The image only honours it at `initdb`, on an empty data directory. On an existing volume the role keeps its old password: change it with `docker compose exec db psql -U "$POSTGRES_USER" -d postgres -c "ALTER USER ... PASSWORD ..."`, or delete the volume and reload. |
 | API healthy, map empty | `bootstrap` has not finished. Check `/api/v1/progress`. |
 | drive/walk/bike "unavailable" | Valhalla is down or has no tiles. `/api/v1/directions/status` says which. |
 | `bind source path does not exist` on valhalla | Run `deploy/valhalla/fetch.sh` first; the mount is deliberately not auto-created. |
