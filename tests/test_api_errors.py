@@ -5,6 +5,7 @@ TestClient(app) without `with`: the lifespan would open a real pool."""
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.errors import QueryCanceled
 from psycopg_pool import PoolTimeout
 
@@ -82,4 +83,33 @@ def test_dsn_requires_a_password(monkeypatch):
     monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
     with pytest.raises(RuntimeError, match="POSTGRES_PASSWORD"):
         Settings(_env_file=None, postgres_password="").dsn
-    assert ":x@" in Settings(_env_file=None, postgres_password="x").dsn
+    assert conninfo_to_dict(Settings(_env_file=None, postgres_password="x").dsn)["password"] == "x"
+
+
+def test_dsn_survives_url_hostile_password_characters():
+    """A password is a value, not part of the DSN's grammar.
+
+    `openssl rand -base64 36` (DEPLOY.md) emits "/" and "+" routinely. Built as
+    a postgresql:// URL, an unescaped "/" ended the authority: libpq took the
+    username as the host and half the password as the port, failing with
+    "failed to resolve host" / "Servname not supported for ai_socktype" and
+    then a PoolTimeout, with nothing naming the password as the cause.
+    """
+    from safety.config import Settings
+
+    password = "9hr/Ld+YSO=jqJ 8Zb'URn@rD:bj9c\\RVRxSM"
+    parsed = conninfo_to_dict(
+        Settings(
+            _env_file=None,
+            postgres_password=password,
+            postgres_user="safety",
+            postgres_db="safety",
+            postgres_host="db",
+            postgres_port=5432,
+        ).dsn
+    )
+    assert parsed["password"] == password
+    assert parsed["host"] == "db"
+    assert parsed["port"] == "5432"
+    assert parsed["user"] == "safety"
+    assert parsed["dbname"] == "safety"

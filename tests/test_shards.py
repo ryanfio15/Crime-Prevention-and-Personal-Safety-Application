@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.conninfo import conninfo_to_dict
 
 from safety import bootstrap, joblock, migrate, ops, shards
 from safety.api import main
@@ -141,8 +142,8 @@ def test_joblock_uses_its_own_host(monkeypatch):
     joblock._connect()
     monkeypatch.setattr(settings, "joblock_host", "")
     joblock._connect()
-    assert "@safety-db1-rw:" in seen[0]
-    assert "@safety-db2-rw:" in seen[1]
+    assert conninfo_to_dict(seen[0])["host"] == "safety-db1-rw"
+    assert conninfo_to_dict(seen[1])["host"] == "safety-db2-rw"
 
 
 # --------------------------------------------------------------------------- API

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from psycopg.conninfo import make_conninfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -274,12 +275,25 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 "POSTGRES_PASSWORD is not set; put it in the instance .env (see .env.example)"
             )
+        # Keyword/value form, NOT a postgresql:// URL. A URL requires the
+        # password to be percent-encoded, and the passwords this project tells
+        # you to generate routinely contain "/" and "+" (openssl rand -base64).
+        # An unescaped "/" terminates the URL authority, so libpq read the
+        # *username* as the host and the first half of the password as the
+        # port -- surfacing as "failed to resolve host 'safety'" and
+        # "Servname not supported for ai_socktype", then a PoolTimeout, with
+        # nothing pointing at the password. make_conninfo quotes every value
+        # itself, so no character in any of them can reshape the DSN.
+        #
         # connect_timeout rides on the DSN so it applies to both plain
         # connections (safety/db.py) and the API's pool (safety/api/main.py).
-        return (
-            f"postgresql://{self.postgres_user}:{self.postgres_password}"
-            f"@{host}:{self.postgres_port}/{self.postgres_db}"
-            f"?connect_timeout={self.connect_timeout_seconds}"
+        return make_conninfo(
+            host=host,
+            port=self.postgres_port,
+            user=self.postgres_user,
+            password=self.postgres_password,
+            dbname=self.postgres_db,
+            connect_timeout=self.connect_timeout_seconds,
         )
 
     @property
