@@ -507,10 +507,25 @@ otherwise have to rediscover.
 
 ### Build the DSN as keyword/value, not a URL
 
-- **Branch:** `prune-for-delivery`. Not pushed at the time of writing.
+- **Branch:** `main`, pushed to `origin/main`. Committed first on
+  `prune-for-delivery` as `e8e03b5`, then cherry-picked onto `main`.
 - **Scope:** `safety/config.py`, `tests/test_api_errors.py`,
   `tests/test_shards.py`, `DEPLOY.md`, `CLAUDE.md`. No schema, ETL or frontend
   change.
+
+**`prune-for-delivery` is gone, and `main` is now the working branch.** The
+branch was merged as PR #27 (`073cf02`, "Prune for delivery") — a **squash**
+merge, so `448fd1b`, `a6d0891` and `ae8ee8a` are *not* ancestors of `main` even
+though all of their content is. Two things follow for anyone reading the three
+entries below this one: the SHAs they cite exist only in the PR's history on
+GitHub, and the "merge or rebase onto `origin/main` first or `2d5c6d9` is lost"
+warning in the bottom entry is **discharged** — the squash landed on top of
+`2d5c6d9`, so the close-buttons fix is present (verified:
+`git diff ae8ee8a origin/main` is exactly that commit's 17 lines across
+`web/app.js`, `web/index.html` and `web/styles.css`). The branch was then
+deleted locally and on the remote. A local tag `prune-for-delivery-orig` points
+at `e8e03b5` on this machine only; it is the last pointer to the pre-squash
+SHAs and nothing on the remote keeps them.
 
 **The bug.** `Settings.dsn_for` interpolated a `postgresql://` URL, which
 requires the password to be percent-encoded, and `DEPLOY.md` told you to
