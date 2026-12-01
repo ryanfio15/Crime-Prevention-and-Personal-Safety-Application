@@ -94,16 +94,23 @@ annotated with the activity level of the cells the route passes through.
 Cities: `phl` Philadelphia, `chi` Chicago, `sea` Seattle, `lax` Los Angeles,
 `dc` Washington DC, `aus` Austin.
 
-Three containers:
+Five services, three of them profile-gated:
 
 | Service | Image | Role |
 |---|---|---|
 | `db` | `postgis/postgis:17-3.5` | Everything persistent. Published on `127.0.0.1:55432`. |
 | `api` | built from `./Dockerfile` | FastAPI + the static frontend, one process. Published on `127.0.0.1:8000`. Also runs the ETL with a different command. |
 | `valhalla` | `ghcr.io/valhalla/valhalla:3.9.1` (digest-pinned) | Street routing. Published on `127.0.0.1:58002`, behind the `routing` profile. |
+| `proxy` | `nginx:1.27-alpine` | TLS and the rate limits. **The only service published on `0.0.0.0`** — `80` and `443`. Behind the `public` profile. |
+| `certbot` | `certbot/certbot:v3.1.0` | Certificate issuance and renewal. `run --rm` only, never a running service. Behind the `public` profile. |
 
-nginx on the host terminates TLS and proxies to the API. Nothing but nginx is
-reachable from outside.
+Only `db` and `api` start by default. Everything else is profile-gated, so a
+plain `docker compose up -d` binds nothing beyond loopback and the machine stays
+invisible from the network.
+
+TLS is terminated either by the `proxy` container (`DEPLOY.md` 5a, and the only
+option on Windows) or by host nginx on a Linux server (`DEPLOY.md` 5b). Either
+way nothing but the proxy is reachable from outside.
 
 ## 2. Necessary components
 
@@ -197,10 +204,19 @@ root via `setpriv`), `docker-compose.yml`, `.dockerignore`, `.env.example`,
 
 Surviving from `deploy/`:
 
-- `deploy/nginx/safety.conf` — the production front end: rate-limit zones, gzip,
-  proxy headers, the two-tier limiter.
-- `deploy/nginx/safety-dev.conf` — the second instance on the same host. Keep
-  only if a dev instance is still wanted; otherwise prune.
+- `deploy/nginx/safety.conf` — the production front end for **host** nginx on
+  Linux: rate-limit zones, gzip, proxy headers, the two-tier limiter. Kept for
+  that path; `DEPLOY.md` 5b.
+- `deploy/nginx/safety-proxy.conf.template` — the same front end as a
+  **container**, for the `public` compose profile and `DEPLOY.md` 5a. Four
+  differences from the above and no others: the upstream is `api:8000` (inside a
+  container `127.0.0.1` is the container itself), the TLS and :80-redirect
+  blocks are written out instead of injected by `certbot --nginx`, the hostname
+  is `${PUBLIC_HOST}` substituted by the nginx image's envsubst at start, and
+  there is an ACME webroot location so renewal does not need downtime. This is
+  the path that works on Windows, where certbot's nginx plugin and systemd do
+  not exist.
+  (`deploy/nginx/safety-dev.conf` was removed in the prune — see section 5.)
 - `deploy/valhalla/fetch.sh`, `smoke.sh`, `build.sh`, `regions.tsv` — tile
   install, tile smoke test, the Actions-side build, and the city list. `build.sh`
   runs in CI, not on the server, but the workflow needs it.
@@ -223,6 +239,21 @@ a well-known password cannot reach a deployment. Settings that matter most:
 `BACKFILL_MONTHS`, `RETENTION_DAYS`, `ENABLE_RATE_LIMIT`, `DIRECTIONS_ENABLED`,
 `SOCRATA_APP_TOKEN`, `ROUTING_CONTACT`, `TRANSIT_DAILY_BUDGET`,
 `GEOCODE_DAILY_BUDGET`, `BOOTSTRAP_CITIES`.
+
+**Four keys are read by `docker-compose.yml` only, never by `config.py`** — the
+app has no idea they exist, so do not look for them in `Settings`:
+
+| Key | Default | Purpose |
+|---|---|---|
+| `PUBLIC_HOST` | *(required by the `public` profile)* | The hostname in the proxy's config and its certificate. `DEPLOY.md` 5a. |
+| `ACME_EMAIL` | *(none)* | Let's Encrypt expiry notices, first issuance only. |
+| `API_BIND` | `127.0.0.1` | Where the API's published port binds. `0.0.0.0` only for `DEPLOY.md` 5c, where a proxy on another machine must reach it across the LAN. The API has no authentication, so that needs a host firewall rule naming the proxy. |
+| `TRUSTED_PROXY_IP` | `172.28.0.2` | The single address uvicorn honours `X-Forwarded-For` from, i.e. the reverse proxy. The default is the `proxy` container on the `edge` network. Wrong value and `safety/api/ratelimit.py` keys every visitor into one bucket; a CIDR or `*` lets a client forge the header and mint a bucket per spoofed address. |
+
+`API_BIND` and `TRUSTED_PROXY_IP` go together, and so do `TRUSTED_PROXY_IP` and
+the proxy's actual address — three pairs of values that have to agree across two
+machines in the 5c topology, which is the main reason to prefer 5a when there is
+a choice.
 
 ## 3. End-to-end verification over HTTP
 
@@ -504,6 +535,83 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### Add the `public` profile, and a minimal vhost for a shared host
+
+- **Branch:** `main`, pushed to `origin/main`.
+- **Scope:** `docker-compose.yml` (+128), `DEPLOY.md` (+138), `.env.example`
+  (+24), `deploy/nginx/safety-proxy.conf.template` (new),
+  `deploy/nginx/safety-8443.conf` (new), `deploy/nginx/safety.conf` (+10),
+  `tests/test_security_headers.py`, this file. No application code.
+
+Two ways to put this on the internet, because the first one does not work
+everywhere. The `public` profile (`proxy` + `certbot`, `DEPLOY.md` 5a) owns
+`:80` and `:443` and issues its own Let's Encrypt certificate — the right
+answer on a machine this app has to itself, and the only one on Windows.
+`deploy/nginx/safety-8443.conf` is for the case it cannot cover: a shared host
+whose nginx already serves something else on `:443`.
+
+**The actual target host, measured 2026-12-01.** `roadrunner.cs.wcupa.edu`
+(204.108.163.6, and IPv6 `2605:0:103:200:144:26:62:133`). Findings a later
+reader would otherwise re-derive:
+
+- SSH is on **54322**, not 22; 22 is filtered.
+- Host nginx **1.18.0 (Ubuntu)** already holds `0.0.0.0:80` and `0.0.0.0:443`.
+  Two vhosts: `cbt-lab` (an unrelated app, basic auth, realm
+  `AGLLM Teacher Review`) and `default`. So the `public` profile **cannot run
+  here** — it would collide on both ports. This is why 5b, not 5a.
+- `:80` is reachable from off-campus and `/.well-known/acme-challenge/` returns
+  a plain nginx 404, so HTTP-01 issuance *would* work if a hostname were
+  available. A bare-IP request to `:80` gets a 403 from something with no
+  `Server` header; a request with a real `Host` gets nginx's 200 welcome page.
+  Diagnose `:80` with the `Host` header set, or the 403 will mislead you.
+- The TLS certificate is **not** certbot's and nothing renews it: SSL.com,
+  `CN=roadrunner.cs.wcupa.edu`, SAN that one name only, expires 2027-05-26, at
+  `/etc/ssl/{certs,private}/2026/roadrunner_cs_wcupa_edu.{pem,key}`, configured
+  in `sites-available/default`. **The path is year-stamped and rotated by
+  hand** — `default.bak-2025` sits beside it. `safety-8443.conf` hardcodes the
+  `2026/` path and will break at the next rotation unless both files are
+  updated; the file says so.
+- Because the SAN holds one name and `:443` at it is taken, there is no spare
+  hostname. Hence the alternate port: same hostname, same certificate, a
+  listener that conflicts with nothing. `https://roadrunner.cs.wcupa.edu:8443/`.
+  **Whether inbound 8443 is open was not established** — `ss` shows nothing
+  bound to it locally, and 54322 being open suggests high ports are permitted,
+  but it needs a request from off-host to confirm.
+
+**`TRUSTED_PROXY_IP` is the trap on the host-nginx path, and `127.0.0.1` is the
+wrong answer.** `FORWARDED_ALLOW_IPS` was a hardcoded `127.0.0.1`; it is now
+`${TRUSTED_PROXY_IP:-172.28.0.2}`, defaulting to the `proxy` container on the
+`edge` network. Neither value is right for host nginx: the API's port is
+*published by Docker*, which rewrites the source address, so uvicorn sees the
+bridge gateway and not loopback. Read it off the container
+(`docker compose exec api sh -c 'ip route | head -1'`) and set it in `.env`.
+Wrong value and `safety/api/ratelimit.py` keys every visitor into one bucket.
+
+**`safety-8443.conf` is deliberately smaller than `safety.conf`,** and the
+omissions are reasoned in its header. `gzip` is dropped because the app already
+compresses (`GZipMiddleware`, and `/api/v1/cells` is cached pre-gzipped) — a
+second pass buys nothing. The `upstream` block is dropped for one backend, at
+the cost of keepalive reuse. **`limit_req` is dropped and that is a real
+loss**: the zones must be declared in `http {}`, which is a second file and a
+second root edit, and without them nothing throttles a ~430 KB endpoint on an
+API with no authentication. Add them before this is more than a demo.
+
+**One test was wrong, not merely affected.**
+`test_docs_get_their_own_policy` fetched `/docs` from `main.app`, which
+registers that route at import time from `settings.enable_docs` — so the test
+was a function of the machine's `.env` and went red on any instance configured
+for public exposure (5a sets it false). The policy choice lives in
+`security._is_docs` and depends on nothing but the path, so it now runs the
+middleware over a probe app that always has the route, and additionally asserts
+the app policy still applies off that path — which is what makes the jsdelivr
+allowance docs-specific rather than a hole in the CSP.
+
+**Not verified.** The tests were not run for this commit: the host Python has no
+project dependencies installed and the local stack was down. The change is
+config, documentation and one test rewrite, with no application code touched;
+CI is the gate. nginx itself was never reloaded with `safety-8443.conf` — it
+needs root on the target host and has not been applied there.
 
 ### Build the DSN as keyword/value, not a URL
 
