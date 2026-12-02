@@ -10,7 +10,32 @@
    function of (lat, lng, resolution) and needs no server round trip at all.
    --------------------------------------------------------------------------- */
 
-const API = "/api/v1";
+/** The app's root path, taken from the URL of a file that sits at that root:
+    "" at the origin root, "/safety" for "/safety/app.js". The trailing slash is
+    dropped so `${BASE}/api/v1` is right in both cases.
+
+    Kept character-identical in web/sw.js, which needs the same answer inside a
+    worker that cannot import this copy; tests/js/basepath.test.mjs asserts the
+    two have not drifted. */
+function basePath(url) {
+  return new URL(".", url).pathname.replace(/\/$/, "");
+}
+
+/* Where this deployment is served from. index.html asks for every asset
+   relatively, so those follow a path prefix on their own -- but the API is
+   built from a string here, and a hardcoded "/api/v1" sends every fetch to the
+   ORIGIN root. Under a host nginx serving this app at http://host/safety/ that
+   is the outer site's 404: the page loads, the shell renders, and the map stays
+   empty with a perfectly healthy API behind it.
+
+   Read off this script's own src, which index.html loads relatively and which
+   therefore already carries whatever prefix is in play, whatever path the page
+   itself was opened at. The proxy must strip the prefix (proxy_pass with a
+   trailing slash -- deploy/nginx/safety-subpath.conf); the app is mounted at /
+   and knows nothing about it. */
+const BASE = basePath(document.currentScript?.src ?? location.href);
+
+const API = `${BASE}/api/v1`;
 
 /* The city the map opens framed on, when the visitor's own location is not
    known. Every city is loaded either way; this only picks where to look first. */

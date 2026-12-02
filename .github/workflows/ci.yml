@@ -78,6 +78,7 @@ jobs:
           node --check web/hours.js
           node --check web/directions.js
           node --check web/progress.js
+          node --check web/sw.js
           node --test tests/js/*.test.mjs
       # Vendored libraries have to be the exact published builds, byte for byte,
       # and have to be present -- the page has no CDN to fall back to now

@@ -217,6 +217,12 @@ Surviving from `deploy/`:
   the path that works on Windows, where certbot's nginx plugin and systemd do
   not exist.
   (`deploy/nginx/safety-dev.conf` was removed in the prune — see section 5.)
+- `deploy/nginx/safety-subpath.conf` — **the config the live deployment
+  actually uses.** Two `location` blocks to paste into a vhost that someone else
+  already owns, serving the app at `https://host/safety/`; `DEPLOY.md` 5d. Not a
+  `server` block, so it terminates nothing. The trailing slash on `proxy_pass`
+  is what strips the prefix, and the front end's `basePath` is what puts it back
+  on the API URLs — both halves are required and each fails silently alone.
 - `deploy/valhalla/fetch.sh`, `smoke.sh`, `build.sh`, `regions.tsv` — tile
   install, tile smoke test, the Actions-side build, and the city list. `build.sh`
   runs in CI, not on the server, but the workflow needs it.
@@ -370,7 +376,7 @@ behaved exactly as above.
 ## 4. Unit tests
 
 **Keep the whole suite.** 31 Python test files, 472 tests collected (414 without
-a database, 58 marked `db`), plus 6 JS files with 75 tests. All green
+a database, 58 marked `db`), plus 7 JS files with 81 tests. All green
 *(measured)*. They cost nothing at runtime and are the only safety net for the
 pruning.
 
@@ -379,7 +385,7 @@ pruning.
 ```bash
 python -m pytest -q -m "not db"                      # 414, no database
 SAFETY_TEST_DB=1 python -m pytest -q -m db           # 58, needs live PostGIS
-node --test tests/js/*.test.mjs                      # 75, needs Node 22+
+node --test tests/js/*.test.mjs                      # 81, needs Node 22+
 ```
 
 > **The `db` tests destroy data. Never point them at a loaded database.**
@@ -468,9 +474,14 @@ Ranked by what breaks if they go red.
 - **Operational machinery:** `test_bootstrap.py` (5); `test_joblock.py` (4,
   `db`); `test_schemawait.py` (3); `test_shards.py` (20) the multi-database
   split.
-- **JS (75):** `directions.test.mjs`, `hours.test.mjs`, `html.test.mjs`
+- **JS (81):** `directions.test.mjs`, `hours.test.mjs`, `html.test.mjs`
   (escaping), `progress.test.mjs`, `theme.test.mjs`, `breakpoint.test.mjs` — the
-  pure frontend logic, no DOM or network.
+  pure frontend logic, no DOM or network — plus `basepath.test.mjs` (6), which
+  reads `web/app.js` and `web/sw.js` as text the way `breakpoint.test.mjs` does:
+  it exercises `basePath`, asserts the two copies of it are character-identical,
+  and asserts no root-absolute `/api/` path or absolute `SHELL` entry has come
+  back. That is the only guard on serving the app under a path prefix, and the
+  failure it catches is silent — a rendered page with an empty map.
 
 The pattern throughout: pure logic is tested directly, anything crossing the
 network is tested against captured fixtures, and anything whose correctness is a
@@ -536,20 +547,109 @@ The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
 
+### Serve the app under a path prefix, and drop the `:8443` vhost
+
+- **Branch:** `public-profile-and-shared-host-vhost`, on top of `3c08889`.
+- **Scope:** `web/app.js` (+27), `web/sw.js` (+30), `tests/js/basepath.test.mjs`
+  (new, 6 tests), `deploy/nginx/safety-subpath.conf` (new),
+  `deploy/nginx/safety-8443.conf` (deleted), `DEPLOY.md` (+58),
+  `.github/workflows/ci.yml` (+1), `readme.md`, this file.
+
+**The bug, and why it read as a database failure.** The app is live at
+`http://roadrunner.cs.wcupa.edu/safety/` — a path prefix on the host's existing
+nginx, not the `:8443` listener the entry below planned. The page loaded and the
+map was empty. Measured against the live site before changing anything:
+
+| URL | Result |
+|---|---|
+| `/safety/` | 200, 26,901 B — the UI |
+| `/safety/api/v1/health` | 200, `status: ok`, **728,246 incidents** |
+| `/safety/api/v1/cells?city=phl&resolution=8` | 200, **475,864 B in 0.47 s** |
+| `/api/v1/health` | **404, from the outer site's nginx** |
+
+So the database, the pool and the gold layer were all fine. `index.html` asks
+for every asset relatively (`app.js`, `styles.css`, `vendor/…`), so the shell
+followed the prefix on its own — but `web/app.js:13` was `const API =
+"/api/v1"`, root-absolute, so every fetch went to the origin root and collected
+the other application's 404. **A healthy API and a blank map is this failure's
+signature; it does not look like a client-side bug and it is one.**
+
+**The fix is `basePath`**, duplicated character-for-character in `web/app.js`
+and `web/sw.js`:
+
+```js
+function basePath(url) { return new URL(".", url).pathname.replace(/\/$/, ""); }
+```
+
+`""` at an origin root, `"/safety"` under a prefix, no trailing slash either
+way. app.js reads it off `document.currentScript.src` — the script's own URL,
+which `index.html` loads relatively, so it already carries the prefix whatever
+path the page was opened at (the `location.href` fallback is for a page served
+without `currentScript`; both give the same answer at the app root). Every API
+URL in app.js is built from the one `API` constant, so that is the only line
+that had to change. At the origin root `BASE` is `""` and the strings are
+byte-identical to what they were.
+
+**`sw.js` was the non-obvious half.** Its `SHELL` and navigation fallback are
+already relative (`"./"`), resolved against the worker's own URL, so those
+followed the prefix for free. But `handledHere()` decided what to leave alone by
+absolute path — `path.startsWith("/api/")` — and that does **not** match
+`/safety/api/v1/cells`. Under the prefix the worker would have cached every data
+response as part of the app shell and replayed it as an offline fallback: stale
+incidents served as if live, which is the exact thing the file's header says it
+refuses to do. The tests are now `${BASE}/api/`, `${BASE}/docs`,
+`${BASE}/openapi.json`, and `CACHE_NAME` goes `v6` → `v7` to retire any shell a
+client already polluted.
+
+**`deploy/nginx/safety-subpath.conf` replaces `safety-8443.conf`,** which is
+deleted along with every reference to port 8443 — the alternate-port idea is
+abandoned, not parked. The new file is two `location` blocks to paste into a
+vhost this app does not own, and the deployment rests on two independent halves:
+the **trailing slash** on `proxy_pass http://127.0.0.1:8000/` strips the prefix
+before the app (which is mounted at `/`) sees it, and `basePath` puts the prefix
+back on the API URLs. Each half fails silently without the other — no slash is
+404 on everything, no `basePath` is the blank map above. `DEPLOY.md` 5d is the
+install, and it says to verify with a `cells` call from *off* the host, because
+`curl` on loopback exercises neither half.
+
+Two things the prefix path does not get, both recorded in the file and in
+`DEPLOY.md` 5d: `limit_req` (the zones must be declared in `http {}`, a
+root-level edit to a file owned by someone else — so nothing throttles a
+~430 KB endpoint on an unauthenticated API), and FastAPI's `/docs`, whose HTML
+asks for `/openapi.json` at the origin root and would need `root_path` set.
+Neither affects the frontend.
+
+**Verified:** `node --test tests/js/*.test.mjs` → **81 pass** (75 + 6 new);
+`node --check` clean on `web/app.js` and `web/sw.js`, and `sw.js` is now in
+CI's `node --check` list, which it was not. The Python suite was **not** run —
+the host Python still has no project dependencies (`pytest --collect-only` dies
+with 29 collection errors) and no Python file was touched. **Not verified: the
+running deployment.** The fix is in the tree, not on the server; the server is
+still serving the old `app.js` until it is redeployed, and `nginx -t` has never
+been run against `safety-subpath.conf` — that needs root on the host.
+
+**One correction to the entry below:** it claims **Branch: `main`, pushed to
+`origin/main`**. That is wrong. `3c08889` is on
+`public-profile-and-shared-host-vhost`, pushed to that branch only; `origin/main`
+is still at `9f4081e`. Both that commit and this one are unmerged.
+
 ### Add the `public` profile, and a minimal vhost for a shared host
 
-- **Branch:** `main`, pushed to `origin/main`.
+- **Branch:** `public-profile-and-shared-host-vhost`, pushed there (**not**
+  `main` — see the correction in the entry above).
 - **Scope:** `docker-compose.yml` (+128), `DEPLOY.md` (+138), `.env.example`
   (+24), `deploy/nginx/safety-proxy.conf.template` (new),
-  `deploy/nginx/safety-8443.conf` (new), `deploy/nginx/safety.conf` (+10),
+  `deploy/nginx/safety-8443.conf` (new, **deleted again** in the entry above —
+  the `:8443` path was abandoned), `deploy/nginx/safety.conf` (+10),
   `tests/test_security_headers.py`, this file. No application code.
 
 Two ways to put this on the internet, because the first one does not work
 everywhere. The `public` profile (`proxy` + `certbot`, `DEPLOY.md` 5a) owns
 `:80` and `:443` and issues its own Let's Encrypt certificate — the right
 answer on a machine this app has to itself, and the only one on Windows.
-`deploy/nginx/safety-8443.conf` is for the case it cannot cover: a shared host
-whose nginx already serves something else on `:443`.
+A second file covered the case it cannot: a shared host whose nginx already
+serves something else on `:443`. That file was an alternate-port listener; it is
+gone, replaced by the path-prefix config in the entry above.
 
 **The actual target host, measured 2026-12-01.** `roadrunner.cs.wcupa.edu`
 (204.108.163.6, and IPv6 `2605:0:103:200:144:26:62:133`). Findings a later
@@ -569,15 +669,13 @@ reader would otherwise re-derive:
   `CN=roadrunner.cs.wcupa.edu`, SAN that one name only, expires 2027-05-26, at
   `/etc/ssl/{certs,private}/2026/roadrunner_cs_wcupa_edu.{pem,key}`, configured
   in `sites-available/default`. **The path is year-stamped and rotated by
-  hand** — `default.bak-2025` sits beside it. `safety-8443.conf` hardcodes the
-  `2026/` path and will break at the next rotation unless both files are
-  updated; the file says so.
+  hand** — `default.bak-2025` sits beside it. Anything that names that path
+  breaks at the next rotation; the path-prefix config avoids the problem
+  entirely by reusing the `default` vhost's own certificate directives rather
+  than repeating them.
 - Because the SAN holds one name and `:443` at it is taken, there is no spare
-  hostname. Hence the alternate port: same hostname, same certificate, a
-  listener that conflicts with nothing. `https://roadrunner.cs.wcupa.edu:8443/`.
-  **Whether inbound 8443 is open was not established** — `ss` shows nothing
-  bound to it locally, and 54322 being open suggests high ports are permitted,
-  but it needs a request from off-host to confirm.
+  hostname and no second vhost to be had. That is what forces a path prefix
+  under the existing one — see the entry above.
 
 **`TRUSTED_PROXY_IP` is the trap on the host-nginx path, and `127.0.0.1` is the
 wrong answer.** `FORWARDED_ALLOW_IPS` was a hardcoded `127.0.0.1`; it is now
@@ -588,14 +686,15 @@ bridge gateway and not loopback. Read it off the container
 (`docker compose exec api sh -c 'ip route | head -1'`) and set it in `.env`.
 Wrong value and `safety/api/ratelimit.py` keys every visitor into one bucket.
 
-**`safety-8443.conf` is deliberately smaller than `safety.conf`,** and the
-omissions are reasoned in its header. `gzip` is dropped because the app already
-compresses (`GZipMiddleware`, and `/api/v1/cells` is cached pre-gzipped) — a
-second pass buys nothing. The `upstream` block is dropped for one backend, at
-the cost of keepalive reuse. **`limit_req` is dropped and that is a real
-loss**: the zones must be declared in `http {}`, which is a second file and a
-second root edit, and without them nothing throttles a ~430 KB endpoint on an
-API with no authentication. Add them before this is more than a demo.
+**A shared-host config is deliberately smaller than `safety.conf`,** and the
+reasoning carried over to `safety-subpath.conf`. `gzip` is dropped because the
+app already compresses (`GZipMiddleware`, and `/api/v1/cells` is cached
+pre-gzipped) — a second pass buys nothing. The `upstream` block is dropped for
+one backend, at the cost of keepalive reuse. **`limit_req` is dropped and that
+is a real loss**: the zones must be declared in `http {}`, which is a second
+file and a second root edit, and without them nothing throttles a ~430 KB
+endpoint on an API with no authentication. Add them before this is more than a
+demo.
 
 **One test was wrong, not merely affected.**
 `test_docs_get_their_own_policy` fetched `/docs` from `main.app`, which
@@ -610,8 +709,8 @@ allowance docs-specific rather than a hole in the CSP.
 **Not verified.** The tests were not run for this commit: the host Python has no
 project dependencies installed and the local stack was down. The change is
 config, documentation and one test rewrite, with no application code touched;
-CI is the gate. nginx itself was never reloaded with `safety-8443.conf` — it
-needs root on the target host and has not been applied there.
+CI is the gate. No nginx config from this commit was ever loaded on the target
+host — that needs root there.
 
 ### Build the DSN as keyword/value, not a URL
 

@@ -123,7 +123,7 @@ To keep tiles current, run `deploy/valhalla/fetch.sh` weekly from cron:
 
 ## 5. nginx and TLS
 
-Three ways to do this; pick one.
+Four ways to do this; pick one.
 
 - **5a — the `proxy` container.** nginx and certbot from this compose file.
   Works on any Docker host including Windows. Use it unless one of the others
@@ -134,6 +134,10 @@ Three ways to do this; pick one.
   hostname's port forward already points at a different machine that holds a
   working certificate, and the app has moved here. That machine keeps TLS; this
   one serves plain HTTP over the LAN and runs no nginx.
+- **5d — a path prefix on a shared host.** For when this machine's nginx
+  already serves someone else's application at the root of `:80`/`:443` and
+  there is no second hostname to be had. The app goes to a path instead:
+  `https://host/safety/`. This is what is deployed.
 
 5a and 5c are mutually exclusive in practice: whichever machine holds the
 router's `:80`/`:443` forward is the edge, and there is only one forward.
@@ -287,6 +291,58 @@ network — hairpin NAT often fails even when the path works):
 ```bash
 curl -s https://<public-host>/api/v1/health
 ```
+
+### 5d. A path prefix on a shared host
+
+For when nginx on this machine already serves another application at the root of
+`:80` and `:443`, and the certificate installed there covers one hostname with
+no spare. Rather than a second hostname or a second port, the app takes a path:
+`https://host/safety/`. The existing vhost keeps the listener, the hostname and
+the certificate; nothing here issues or renews anything.
+
+Paste both `location` blocks from `deploy/nginx/safety-subpath.conf` into the
+`server {}` block that already owns `:443` — it is a snippet, not a vhost — then:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Set `TRUSTED_PROXY_IP` in `.env` as for 5b. It is **not** `127.0.0.1`: Docker
+publishes the API's port and rewrites the source address, so uvicorn sees the
+bridge gateway. Read it off the container with
+`docker compose exec api sh -c 'ip route | head -1'`.
+
+Two things make the prefix work, and both are easy to break:
+
+- **The trailing slash on `proxy_pass`** (`http://127.0.0.1:8000/`) strips
+  `/safety/` before the request reaches the app, which is mounted at `/` and has
+  no idea the prefix exists. Without the slash every request arrives as
+  `/safety/api/v1/...` and 404s.
+- **The front end derives the prefix from its own script URL** (`basePath` in
+  `web/app.js` and `web/sw.js`). Assets in `index.html` are relative and follow
+  the prefix by themselves, but API URLs are built from a string — a root-
+  absolute one sends every fetch to `/api/v1/*` at the origin, where the outer
+  site answers 404. The failure looks like a database problem and is not: the
+  page renders, the shell is fine, the map is empty.
+
+Verify from off the host, since that second failure is invisible locally:
+
+```bash
+curl -s  https://<host>/safety/api/v1/health
+curl -so /dev/null -w '%{http_code} %{size_download}\n' \
+  'https://<host>/safety/api/v1/cells?city=phl&resolution=8'
+```
+
+Health should report a non-zero `incidents`, and `cells` several hundred KB. A
+404 on the second with a 200 on the first is the prefix mismatch above.
+
+What this path does not give you: the `limit_req` tiers live in `http {}`, which
+is a root-level edit to a file this app does not own, so nothing throttles a
+~430 KB endpoint on an API with no authentication. Lift the zones out of
+`deploy/nginx/safety.conf` before this is more than a demo. FastAPI's `/docs`
+also breaks under a prefix — its HTML asks for `/openapi.json` at the origin
+root — but `ENABLE_DOCS` is off in a public deployment and nothing the frontend
+uses is affected.
 
 ## 6. Verify
 

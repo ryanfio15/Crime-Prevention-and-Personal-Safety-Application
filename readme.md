@@ -99,7 +99,7 @@ Data flow:
 | Routing | Valhalla | 3.9.1 | Self-hosted; tiles built in CI |
 | Containers | Docker Engine + Compose v2 | 25+ | The only runtime requirement on the host |
 | CI | GitHub Actions | `ubuntu-latest` | One job named `ci` |
-| Tests | pytest, `node --test` | 9.1.1, Node 22+ | 546 tests *(measured)* |
+| Tests | pytest, `node --test` | 9.1.1, Node 22+ | 553 tests *(measured)* |
 
 Only the 8 top-level Python packages are pinned (`requirements.txt`). Indirect dependencies are not pinned and there
 is no lockfile.
@@ -249,12 +249,12 @@ python3.12 -m venv .venv
 
 ### Tests
 
-546 tests, all passing *(measured)*: 413 Python without a database, 58 marked `db`, 75 JS.
+553 tests, all passing *(measured)*: 414 Python without a database, 58 marked `db`, 81 JS.
 
 ```bash
-python -m pytest -q -m "not db"                       # 413
+python -m pytest -q -m "not db"                       # 414
 SAFETY_TEST_DB=1 python -m pytest -q -m db            # 58, needs live PostGIS
-node --test tests/js/*.test.mjs                       # 75; the glob is required
+node --test tests/js/*.test.mjs                       # 81; the glob is required
 node --check web/app.js                               # one file per call
 for f in deploy/lib/smoke.sh deploy/valhalla/*.sh; do bash -n "$f"; done
 shellcheck deploy/lib/smoke.sh deploy/valhalla/*.sh
