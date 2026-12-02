@@ -123,6 +123,66 @@ To keep tiles current, run `deploy/valhalla/fetch.sh` weekly from cron:
 
 ## 5. nginx and TLS
 
+Four ways to do this; pick one.
+
+- **5a — the `proxy` container.** nginx and certbot from this compose file.
+  Works on any Docker host including Windows. Use it unless one of the others
+  describes your situation; it is the only self-contained option.
+- **5b — host nginx.** The original path for a Linux server running the app
+  itself. Needs certbot's nginx plugin and systemd, so not Windows.
+- **5c — another machine on the LAN fronts this one.** For when the public
+  hostname's port forward already points at a different machine that holds a
+  working certificate, and the app has moved here. That machine keeps TLS; this
+  one serves plain HTTP over the LAN and runs no nginx.
+- **5d — a path prefix on a shared host.** For when this machine's nginx
+  already serves someone else's application at the root of `:80`/`:443` and
+  there is no second hostname to be had. The app goes to a path instead:
+  `https://host/safety/`. This is what is deployed.
+
+5a and 5c are mutually exclusive in practice: whichever machine holds the
+router's `:80`/`:443` forward is the edge, and there is only one forward.
+
+### 5a. The `proxy` container (any Docker host)
+
+Set `PUBLIC_HOST` and `ACME_EMAIL` in `.env`. The hostname must already resolve
+to this network's public IP, with `:80` and `:443` forwarded to **this** machine.
+
+Issue the certificate first — nginx will not load a config whose
+`ssl_certificate` file is missing, so the proxy cannot start before this. The
+proxy must be down so certbot can bind `:80` itself:
+
+```bash
+docker compose --profile public run --rm --service-ports certbot \
+  certonly --standalone -d "$PUBLIC_HOST" \
+  --email "$ACME_EMAIL" --agree-tos --no-eff-email
+docker compose --profile public up -d proxy
+```
+
+Renewal, with the proxy up, over the webroot both containers share:
+
+```bash
+docker compose --profile public run --rm certbot renew --webroot -w /var/www/certbot
+docker compose --profile public exec proxy nginx -s reload
+```
+
+Certificates last 90 days and **nothing here schedules that** — on Linux a cron
+or systemd timer, on Windows a Task Scheduler entry. It is the one part of this
+deploy that is not in the repository.
+
+`proxy` is the only service published beyond loopback. `db`, `api` and
+`valhalla` stay on `127.0.0.1`; do not change them to `0.0.0.0`.
+
+Two settings have to agree, or the rate limits key on the proxy instead of the
+visitor and everyone shares one bucket: the proxy's fixed address on the `edge`
+network (`172.28.0.2`) and `api`'s `FORWARDED_ALLOW_IPS`. Change them together.
+
+If something else on the LAN fronts this proxy — for instance another machine
+keeps the router's port forward and reverse-proxies here — then uncomment the
+`set_real_ip_from` block in `deploy/nginx/safety-proxy.conf.template` and name
+that machine, for the same reason.
+
+### 5b. Host nginx (Linux server)
+
 ```bash
 sudo cp deploy/nginx/safety.conf /etc/nginx/sites-available/safety
 sudo ln -sf /etc/nginx/sites-available/safety /etc/nginx/sites-enabled/safety
@@ -149,6 +209,140 @@ What that config does beyond proxying: rate limits `/api/v1/cells` to 2 r/s
 concurrent connections per address at 20, and gzips JSON. The API has no
 authentication, so these limits are the only thing between a stranger and a
 repeated full-city layer build. Keep them.
+
+### 5c. Another machine on the LAN fronts this one
+
+For when the public hostname's port forward already points at a *different*
+machine — one that holds a working certificate — and the app now runs here. That
+machine stays the public edge and reverse-proxies across the LAN; this machine
+runs no nginx and terminates no TLS, so there is nothing to issue or renew here.
+
+Both machines have to be on for the site to answer, and the LAN hop is plain
+HTTP, so it is only as private as the network.
+
+**On this machine.** In `.env`:
+
+```
+API_BIND=0.0.0.0                   # publish the API off loopback
+TRUSTED_PROXY_IP=<the front machine's LAN address>
+```
+
+Then restrict the port to the front machine and apply:
+
+```powershell
+# PowerShell as Administrator. Without this, every device on the LAN can reach
+# an unauthenticated API.
+New-NetFirewallRule -DisplayName "safety api from proxy" -Direction Inbound `
+  -Protocol TCP -LocalPort 8000 -RemoteAddress <front machine's LAN address> `
+  -Action Allow
+```
+
+Two things about Windows Firewall that decide whether that rule does anything:
+
+- **Allow rules are OR'd, never ANDed.** Adding a narrow allow cannot restrict
+  what a broader allow already permits, and an explicit block beats every allow,
+  so you cannot express "port 8000, but only from X" by adding a block. The
+  restriction works only because the default inbound action is *block*: with no
+  matching allow rule the port is closed, and this rule opens it for exactly one
+  address.
+- **Docker Desktop ships inbound allow rules for `com.docker.backend.exe` with
+  `LocalPort Any` and `RemoteAddress Any`**, which would expose every published
+  port to the whole network. On a default install they are scoped to the
+  **Public** profile only. Check which profile the active network uses:
+
+  ```powershell
+  Get-NetConnectionProfile | Select-Object InterfaceAlias,NetworkCategory
+  Get-NetFirewallRule -DisplayName 'Docker Desktop Backend' | Select-Object Profile,Action
+  ```
+
+  If the active network is Private and those rules are Public-only, the rule
+  above behaves as intended. If the network is ever reclassified as Public — a
+  single click in the network settings — those Docker rules take effect and
+  port 8000 is open to everything on that network regardless of this rule.
+
+```bash
+docker compose up -d api
+```
+
+`TRUSTED_PROXY_IP` is not optional. uvicorn only honours `X-Forwarded-For` from
+an address it trusts, so with it unset the limiter keys every visitor on the
+front machine's address and the whole internet shares one bucket.
+
+**On the front machine.** One line in its installed nginx config — the upstream:
+
+```nginx
+upstream safety_api {
+    server <this machine's LAN address>:8000;    # was 127.0.0.1:8000
+    keepalive 16;
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Nothing else in that file changes: it is still the first hop from the internet,
+so its own `$binary_remote_addr` rate limits and its TLS keep working as they
+are. Do **not** add `set_real_ip_from` there — it is the edge, not behind one.
+
+Verify from outside the LAN (a phone on cellular, not a browser on this
+network — hairpin NAT often fails even when the path works):
+
+```bash
+curl -s https://<public-host>/api/v1/health
+```
+
+### 5d. A path prefix on a shared host
+
+For when nginx on this machine already serves another application at the root of
+`:80` and `:443`, and the certificate installed there covers one hostname with
+no spare. Rather than a second hostname or a second port, the app takes a path:
+`https://host/safety/`. The existing vhost keeps the listener, the hostname and
+the certificate; nothing here issues or renews anything.
+
+Paste both `location` blocks from `deploy/nginx/safety-subpath.conf` into the
+`server {}` block that already owns `:443` — it is a snippet, not a vhost — then:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Set `TRUSTED_PROXY_IP` in `.env` as for 5b. It is **not** `127.0.0.1`: Docker
+publishes the API's port and rewrites the source address, so uvicorn sees the
+bridge gateway. Read it off the container with
+`docker compose exec api sh -c 'ip route | head -1'`.
+
+Two things make the prefix work, and both are easy to break:
+
+- **The trailing slash on `proxy_pass`** (`http://127.0.0.1:8000/`) strips
+  `/safety/` before the request reaches the app, which is mounted at `/` and has
+  no idea the prefix exists. Without the slash every request arrives as
+  `/safety/api/v1/...` and 404s.
+- **The front end derives the prefix from its own script URL** (`basePath` in
+  `web/app.js` and `web/sw.js`). Assets in `index.html` are relative and follow
+  the prefix by themselves, but API URLs are built from a string — a root-
+  absolute one sends every fetch to `/api/v1/*` at the origin, where the outer
+  site answers 404. The failure looks like a database problem and is not: the
+  page renders, the shell is fine, the map is empty.
+
+Verify from off the host, since that second failure is invisible locally:
+
+```bash
+curl -s  https://<host>/safety/api/v1/health
+curl -so /dev/null -w '%{http_code} %{size_download}\n' \
+  'https://<host>/safety/api/v1/cells?city=phl&resolution=8'
+```
+
+Health should report a non-zero `incidents`, and `cells` several hundred KB. A
+404 on the second with a 200 on the first is the prefix mismatch above.
+
+What this path does not give you: the `limit_req` tiers live in `http {}`, which
+is a root-level edit to a file this app does not own, so nothing throttles a
+~430 KB endpoint on an API with no authentication. Lift the zones out of
+`deploy/nginx/safety.conf` before this is more than a demo. FastAPI's `/docs`
+also breaks under a prefix — its HTML asks for `/openapi.json` at the origin
+root — but `ENABLE_DOCS` is off in a public deployment and nothing the frontend
+uses is affected.
 
 ## 6. Verify
 

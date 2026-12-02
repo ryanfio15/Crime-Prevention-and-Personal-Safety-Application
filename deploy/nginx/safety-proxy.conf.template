@@ -1,0 +1,201 @@
+# nginx front end for the container deploy -- the public edge.
+#
+# This is deploy/nginx/safety.conf adapted to run *as a container* instead of as
+# host nginx on a Linux box. Four differences, and nothing else:
+#
+#   1. The upstream is the compose service `api`, not 127.0.0.1:8000. Inside a
+#      container 127.0.0.1 is the container itself, so the host-nginx form
+#      cannot work here.
+#   2. The TLS and :80-redirect blocks are written out explicitly rather than
+#      left for `certbot --nginx` to inject. There is no nginx plugin in this
+#      image and no systemd to reload, so the certbot files that the host
+#      version includes (options-ssl-nginx.conf, ssl-dhparams.pem) are replaced
+#      with the settings spelled out below.
+#   3. The hostname is ${PUBLIC_HOST}, substituted at container start. The
+#      nginx image runs envsubst over /etc/nginx/templates/*.template into
+#      /etc/nginx/conf.d/, which is inside `http {}` -- which the limit_req_zone
+#      directives below require.
+#   4. A /.well-known/acme-challenge/ location, so `certbot renew` can use the
+#      webroot plugin through this proxy without taking the site down.
+#
+# First issuance has to happen BEFORE this proxy first starts, because nginx
+# refuses to load a config whose ssl_certificate file does not exist. See
+# DEPLOY.md section 5.
+#
+# NOTE the rate limits key on $binary_remote_addr, which is only the real client
+# when this nginx is the first hop. Forwarding :80/:443 from the router straight
+# to this machine preserves the client address, so that holds. If instead you
+# front this with ANOTHER proxy on the LAN -- e.g. the old server keeps the port
+# forward and reverse-proxies here -- uncomment the real_ip block below and name
+# that machine, or every visitor shares one rate-limit bucket.
+
+# ---------------------------------------------------------------------------
+# Rate limiting (S7)
+#
+# The app has no auth, so the only thing standing between a stranger and a
+# repeated full-city GeoJSON build is this. Two zones because the endpoints are
+# not equally expensive:
+#
+#   safety_cells  GET /api/v1/cells -- the whole city's hexagons in one
+#                 document, and per S6 the bulk of the bytes on the wire. The
+#                 frontend only refetches it on a window/category/resolution
+#                 change and on first load; it sends no bbox, so panning and
+#                 zooming cost nothing. A person working the dropdowns cannot
+#                 sustain 2r/s, and burst=10 absorbs someone clicking through
+#                 every category in one go.
+#
+#   safety_api    everything else -- /version (polled once a minute per open
+#                 tab), /cells/{h3} (fired on each hexagon click), /cities,
+#                 /quality, /progress, and the four directions endpoints. All
+#                 cheap or cached in-process, so the limit is loose enough to be
+#                 invisible: a page load is ~5 requests and burst=20 swallows it.
+#
+# nginx picks `location = /api/v1/cells` for the exact path and the `/api/v1/`
+# prefix for everything else, so /cells/{h3} correctly lands in the loose zone
+# rather than the tight one.
+#
+# 10m of zone state tracks roughly 160k distinct client addresses -- far more
+# than this will ever see. `nodelay` serves the burst immediately instead of
+# queueing it, which is what keeps the map feeling instant; excess gets 429
+# rather than nginx's default 503, since the client is the one being throttled.
+# ---------------------------------------------------------------------------
+
+limit_req_zone  $binary_remote_addr  zone=safety_cells:10m  rate=2r/s;
+limit_req_zone  $binary_remote_addr  zone=safety_api:10m    rate=10r/s;
+limit_conn_zone $binary_remote_addr  zone=safety_conn:10m;
+
+limit_req_status  429;
+limit_conn_status 429;
+
+# Log throttling at `warn` so a tripped limit is visible in the error log
+# without turning on debug logging.
+limit_req_log_level warn;
+
+upstream safety_api {
+    # The compose service name. Docker's embedded DNS resolves it on the `edge`
+    # network; the api container's published port is loopback-only on the host
+    # and is not involved.
+    server api:8000;
+    # Reuse upstream connections; the map fires several requests per
+    # interaction and a fresh handshake each time is pure latency.
+    keepalive 16;
+}
+
+# ---------------------------------------------------------------------------
+# :80 -- ACME challenges, and a redirect for everything else.
+# ---------------------------------------------------------------------------
+server {
+    listen      80;
+    listen      [::]:80;
+    server_name ${PUBLIC_HOST};
+
+    access_log /var/log/nginx/safety.access.log;
+    error_log  /var/log/nginx/safety.error.log;
+
+    # Must stay on plain :80 and must not redirect: Let's Encrypt fetches this
+    # over HTTP. Shared volume with the certbot service.
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# :443 -- the site.
+# ---------------------------------------------------------------------------
+server {
+    listen      443 ssl;
+    listen      [::]:443 ssl;
+    http2       on;
+    server_name ${PUBLIC_HOST};
+
+    access_log /var/log/nginx/safety.access.log;
+    error_log  /var/log/nginx/safety.error.log;
+
+    ssl_certificate     /etc/letsencrypt/live/${PUBLIC_HOST}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${PUBLIC_HOST}/privkey.pem;
+
+    # Written out rather than included from certbot's options-ssl-nginx.conf,
+    # which this image has no way to produce. Equivalent to certbot's current
+    # "intermediate" profile: TLS 1.2 and 1.3 only.
+    ssl_protocols             TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache         shared:SSL:10m;
+    ssl_session_timeout       1d;
+    ssl_session_tickets       off;
+
+    # HSTS is deliberately NOT set. ddns.net is a shared parent domain, and a
+    # max-age here would be remembered by browsers for every sibling hostname
+    # if includeSubDomains were ever added. The app's own security headers
+    # (safety/api/security.py) travel with each response regardless.
+
+    # If another proxy on the LAN sits in front of this one, name it here or
+    # the rate limits key on that proxy instead of the visitor:
+    # set_real_ip_from 192.168.1.X;      # the fronting machine's LAN address
+    # real_ip_header    X-Forwarded-For;
+    # real_ip_recursive on;
+
+    # Nothing in this app accepts an upload; every endpoint is a GET or a small
+    # JSON POST to /directions and /geocode.
+    client_max_body_size 1m;
+
+    # Caps concurrent sockets per address. Complements the request-rate limits:
+    # 20 slow-drip connections cost nothing in requests-per-second but still tie
+    # up the uvicorn worker's pool.
+    limit_conn safety_conn 20;
+
+    # -----------------------------------------------------------------------
+    # Compression (S6). The cells document is JSON of mostly repeated hex
+    # geometry and compresses hard. text/html is always gzipped by nginx and
+    # must not be listed here.
+    #
+    # In `server` context rather than `http` for the same reason as the host
+    # config: the base nginx.conf in this image already sets `gzip on;` inside
+    # `http {}`, and a duplicate at the same level is fatal rather than an
+    # override.
+    #
+    # /api/v1/cells is served from the API's cache as pre-gzipped bytes
+    # (section 3.3), and nginx will not recompress a response that already
+    # carries Content-Encoding, so this applies to everything else.
+    # -----------------------------------------------------------------------
+    gzip              on;
+    gzip_types        application/json application/geo+json application/javascript
+                      text/css text/plain image/svg+xml;
+    gzip_min_length   1024;
+    gzip_proxied      any;
+    gzip_vary         on;
+    gzip_comp_level   5;
+
+    # Inherited by every location below. uvicorn runs with --proxy-headers and
+    # --forwarded-allow-ips set to this container's address on the `edge`
+    # network (docker-compose.yml), so it trusts these from here and nowhere
+    # else.
+    proxy_http_version 1.1;
+    proxy_set_header   Connection        "";
+    proxy_set_header   Host              $host;
+    proxy_set_header   X-Real-IP         $remote_addr;
+    proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header   X-Forwarded-Proto $scheme;
+    proxy_read_timeout 60s;
+
+    # The expensive one. Exact match, so only the layer document lands here.
+    location = /api/v1/cells {
+        limit_req zone=safety_cells burst=10 nodelay;
+        proxy_pass http://safety_api;
+    }
+
+    location /api/v1/ {
+        limit_req zone=safety_api burst=20 nodelay;
+        proxy_pass http://safety_api;
+    }
+
+    # Static frontend, plus /docs when ENABLE_DOCS is on -- leave it off on a
+    # public instance. FastAPI serves the web/ directory from the same process
+    # at / (safety/api/main.py), so one block covers the whole app.
+    location / {
+        proxy_pass http://safety_api;
+    }
+}

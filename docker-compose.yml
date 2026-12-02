@@ -153,20 +153,39 @@ services:
       # The one path the app writes. docker-entrypoint.sh chowns it to the
       # unprivileged `safety` account before dropping root.
       BRONZE_ROOT: /data/bronze
-      # nginx on the host is the only hop to trust (deploy/nginx/safety.conf).
-      FORWARDED_ALLOW_IPS: 127.0.0.1
+      # The one hop to trust. uvicorn walks X-Forwarded-For from the right and
+      # skips exactly this address, so safety/api/ratelimit.py keys on the real
+      # visitor (tests/test_ratelimit.py). A CIDR or `*` would let a client
+      # forge the first XFF element and get a bucket per spoofed address.
+      #
+      # Default 172.28.0.2 is the `proxy` container's fixed address on the
+      # `edge` network -- correct for DEPLOY.md 5a, and inert when nothing is
+      # proxying. For 5c, where another machine on the LAN terminates TLS and
+      # proxies here, set TRUSTED_PROXY_IP in .env to THAT machine's address.
+      # Leaving it at the default there would put every visitor in one
+      # rate-limit bucket, because the only address uvicorn would ever see is
+      # untrusted and the header would be ignored.
+      FORWARDED_ALLOW_IPS: ${TRUSTED_PROXY_IP:-172.28.0.2}
     volumes:
       - safety_bronze:/data/bronze
     ports:
-      # Loopback only: nginx terminates TLS on the host and proxies here
-      # (deploy/nginx/safety.conf, upstream safety_api -> 127.0.0.1:8000).
-      - "127.0.0.1:${API_PORT:-8000}:8000"
+      # Loopback by default: either nothing outside this host needs the API, or
+      # the `proxy` container reaches it over the `edge` network rather than
+      # through this published port.
+      #
+      # Set API_BIND=0.0.0.0 for DEPLOY.md 5c, where a reverse proxy on ANOTHER
+      # machine has to reach this port across the LAN. That exposes an
+      # unauthenticated API to the whole local network, so pair it with a host
+      # firewall rule restricting the port to the proxy's address -- 5c has the
+      # command.
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
-    # Both networks: the database on the default bridge, Valhalla on its own.
-    # The container talks to each by service name; neither can reach the other.
-    networks: [default, routing]
+    # Three networks: the database on the default bridge, Valhalla on its own,
+    # and `edge` for the public proxy. The container talks to each by service
+    # name; none of the three can reach either of the others.
+    networks: [default, routing, edge]
     healthcheck:
       # /api/v1/health reads the database, so this is green only once the
       # schema is migrated and the pool is up.
@@ -176,12 +195,115 @@ services:
       retries: 6
       start_period: 20s
 
+  # ------------------------------------------------------------------ public
+  # The public edge: TLS termination and the rate limits, in front of `api`.
+  # Behind the `public` profile, so a plain `docker compose up -d` still binds
+  # nothing but loopback and this machine stays invisible from the network.
+  #
+  #   docker compose --profile public up -d proxy
+  #
+  # This is the ONLY service in the file published on 0.0.0.0. db, api and
+  # valhalla stay on 127.0.0.1 and are reachable only through here or from the
+  # host itself -- do not "fix" them to 0.0.0.0.
+  #
+  # First run needs a certificate before nginx will load its config at all; see
+  # the certbot service below and DEPLOY.md section 5.
+  proxy:
+    image: nginx:1.27-alpine
+    container_name: safety_proxy
+    profiles: ["public"]
+    restart: unless-stopped
+    environment:
+      # Substituted into the template at start by the image's own entrypoint.
+      #
+      # Deliberately NOT ${PUBLIC_HOST:?...}. Compose interpolates the whole
+      # file before it looks at profiles, so a required variable here fails
+      # every command in the project -- `up -d api`, `logs`, `ps` -- on a
+      # deployment that never starts this service. Unset, the template renders
+      # a server_name nginx will not accept and the proxy fails to start, which
+      # is the same error at the only moment it is the right one.
+      #
+      # A hostname, not a URL: no scheme, no port, no path. It becomes nginx's
+      # server_name and certbot's -d, and both reject anything else.
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+    ports:
+      # The public ports. 80 is not optional even if you only want HTTPS:
+      # Let's Encrypt's HTTP-01 renewal arrives there, and the server block
+      # redirects everything else.
+      - "80:80"
+      - "443:443"
+    volumes:
+      # envsubst turns *.template in this directory into /etc/nginx/conf.d/*.
+      - ./deploy/nginx/safety-proxy.conf.template:/etc/nginx/templates/safety.conf.template:ro
+      # Shared with certbot: the live certificate and the renewal state.
+      - safety_letsencrypt:/etc/letsencrypt
+      # Shared with certbot: where the HTTP-01 challenge files are written and
+      # where this nginx serves /.well-known/acme-challenge/ from.
+      - safety_certbot_webroot:/var/www/certbot
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      edge:
+        # Fixed, because api's FORWARDED_ALLOW_IPS names this exact address.
+        # Change the two together.
+        ipv4_address: 172.28.0.2
+    healthcheck:
+      # Any answer on :80 proves nginx parsed its config and is listening; the
+      # redirect makes 301 the expected status.
+      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1/ 2>&1 | grep -qE 'HTTP/1.1 (301|200)'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Certificate issuance and renewal. Never runs as a long-lived service -- it
+  # is invoked with `run --rm`, which is why it has no restart policy and no
+  # healthcheck. Both commands are in DEPLOY.md section 5; in short:
+  #
+  #   first issuance, with proxy DOWN so certbot can bind :80 itself --
+  #     docker compose --profile public run --rm --service-ports certbot \
+  #       certonly --standalone -d "$PUBLIC_HOST" \
+  #       --email "$ACME_EMAIL" --agree-tos --no-eff-email
+  #
+  #   renewal, with proxy UP, over the shared webroot --
+  #     docker compose --profile public run --rm certbot renew --webroot -w /var/www/certbot
+  #     docker compose --profile public exec proxy nginx -s reload
+  #
+  # Let's Encrypt certificates last 90 days. Nothing here schedules the
+  # renewal: on Windows that is a Task Scheduler entry, and it is the one piece
+  # of this that is not in the repository.
+  certbot:
+    image: certbot/certbot:v3.1.0
+    container_name: safety_certbot
+    profiles: ["public"]
+    ports:
+      # Only bound when invoked with `--service-ports`, for --standalone
+      # issuance. The proxy must be down for that; they both want :80.
+      - "80:80"
+    volumes:
+      - safety_letsencrypt:/etc/letsencrypt
+      - safety_certbot_webroot:/var/www/certbot
+    networks: [edge]
+
 
 volumes:
   safety_db_data:
   safety_bronze:
+  # Private keys and certificates. Losing this volume means re-issuing, and
+  # Let's Encrypt rate-limits duplicate certificates to 5 per hostname per
+  # week -- so do not prune it casually.
+  safety_letsencrypt:
+  safety_certbot_webroot:
 
 networks:
   # The valhalla service's own bridge (above). Created only when the routing
   # profile is up.
   routing: {}
+  # The public proxy's bridge. An explicit subnet with the proxy pinned to
+  # .0.2, because the api service names that exact address in
+  # FORWARDED_ALLOW_IPS and a Docker-assigned address would move.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

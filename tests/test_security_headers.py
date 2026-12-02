@@ -40,10 +40,33 @@ def test_static_page_gets_the_app_policy():
 
 
 def test_docs_get_their_own_policy():
-    r = TestClient(main.app).get("/docs")
+    """The docs CSP is chosen by path, so this holds whatever ENABLE_DOCS is.
+
+    `main.app` registers /docs at import time from `settings.enable_docs`, and a
+    publicly reachable instance sets it false (`DEPLOY.md` 5a) -- so asserting
+    against `main.app` made this test a function of the instance's `.env`, and
+    it went red on any machine configured for public exposure. The policy
+    selection itself lives in `security._is_docs`, which looks at nothing but
+    the path, so exercise the middleware over a probe app that always has the
+    route.
+    """
+    from fastapi import FastAPI
+
+    from safety.api.security import SecurityHeadersMiddleware
+
+    probe = FastAPI(docs_url="/docs", openapi_url="/openapi.json")
+    probe.add_middleware(SecurityHeadersMiddleware)
+
+    r = TestClient(probe).get("/docs")
     assert r.status_code == 200
     assert r.headers["content-security-policy"] == DOCS_CSP
     assert "cdn.jsdelivr.net" in r.headers["content-security-policy"]
+
+    # And the app policy still applies off that path, which is what makes the
+    # jsdelivr allowance specific to the docs rather than a hole in the CSP.
+    assert TestClient(probe).get("/openapi.json").headers[
+        "content-security-policy"
+    ] == APP_CSP
 
 
 def test_no_hsts_over_plain_http():

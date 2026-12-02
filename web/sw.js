@@ -45,9 +45,27 @@
 
 /* Only used to find and delete this worker's caches. Network first refreshes
    the stored copy on every online load, so a deploy never needs a bump here. */
-const CACHE_NAME = "safety-app-shell-v6";
+const CACHE_NAME = "safety-app-shell-v7";
 // "shell-", not just "safety-app-": only this worker's own caches are swept.
 const CACHE_PREFIX = "safety-app-shell-";
+
+/** The app's root path, taken from the URL of a file that sits at that root:
+    "" at the origin root, "/safety" for "/safety/sw.js".
+
+    Character-identical to the copy in web/app.js on purpose -- a worker cannot
+    import from the page's scripts, and tests/js/basepath.test.mjs asserts the
+    two have not drifted. */
+function basePath(url) {
+  return new URL(".", url).pathname.replace(/\/$/, "");
+}
+
+/* This worker's own location, so the path tests in handledHere() survive the
+   app being served under a prefix. Scope already confines the fetch handler to
+   the app's own subtree, which is why SHELL and storedCopy can stay relative --
+   but "/api/" as an absolute path does NOT match "/safety/api/v1/cells", so
+   without this every data response would be stored as part of the shell and
+   replayed as a stale fallback. */
+const BASE = basePath(self.location.href);
 
 const SHELL = [
   "./",
@@ -112,10 +130,14 @@ function handledHere(request) {
   if (request.method !== "GET") return false;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return false;
+  // BASE is "" at the origin root, so these read exactly as they did before a
+  // prefix was possible.
   const path = url.pathname;
-  if (path.startsWith("/api/")) return false;
-  if (path === "/docs" || path.startsWith("/docs/") || path === "/redoc") return false;
-  if (path === "/openapi.json") return false;
+  if (path.startsWith(`${BASE}/api/`)) return false;
+  if (path === `${BASE}/docs` || path.startsWith(`${BASE}/docs/`) || path === `${BASE}/redoc`) {
+    return false;
+  }
+  if (path === `${BASE}/openapi.json`) return false;
   return true;
 }
 
