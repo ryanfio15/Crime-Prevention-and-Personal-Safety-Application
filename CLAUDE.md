@@ -251,7 +251,7 @@ app has no idea they exist, so do not look for them in `Settings`:
 
 | Key | Default | Purpose |
 |---|---|---|
-| `PUBLIC_HOST` | *(required by the `public` profile)* | The hostname in the proxy's config and its certificate. `DEPLOY.md` 5a. |
+| `PUBLIC_HOST` | *(empty)* | A **bare hostname** — no scheme, port or path — for the proxy's `server_name` and its certificate. `DEPLOY.md` 5a. Needed only by the `public` profile, but **do not make it a required variable**: Compose interpolates the whole file before it reads profiles, so `${PUBLIC_HOST:?…}` fails `up -d api`, `logs` and `ps` on a deployment that never starts `proxy`. Unset, nginx refuses to start on an empty `server_name`, which is the same error where it belongs. |
 | `ACME_EMAIL` | *(none)* | Let's Encrypt expiry notices, first issuance only. |
 | `API_BIND` | `127.0.0.1` | Where the API's published port binds. `0.0.0.0` only for `DEPLOY.md` 5c, where a proxy on another machine must reach it across the LAN. The API has no authentication, so that needs a host firewall rule naming the proxy. |
 | `TRUSTED_PROXY_IP` | `172.28.0.2` | The single address uvicorn honours `X-Forwarded-For` from, i.e. the reverse proxy. The default is the `proxy` container on the `edge` network. Wrong value and `safety/api/ratelimit.py` keys every visitor into one bucket; a CIDR or `*` lets a client forge the header and mint a bucket per spoofed address. |
@@ -546,6 +546,38 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### Stop the `public` profile's hostname gating every other command
+
+- **Branch:** `public-profile-and-shared-host-vhost`, on top of `ffdc88b`.
+- **Scope:** `docker-compose.yml` (the one line), `.env.example`, this file.
+
+`PUBLIC_HOST` was `${PUBLIC_HOST:?set PUBLIC_HOST in .env, …}`. **Compose
+interpolates the whole file before it looks at profiles**, so a required
+variable on the profile-gated `proxy` service aborts *every* command in the
+project. On the target host — which never starts `proxy`, because the school's
+nginx owns `:80` and `:443` — `docker compose up -d --build api` failed with
+`required variable PUBLIC_HOST is missing a value` and could not deploy at all.
+`logs` and `ps` would have failed the same way.
+
+It is `${PUBLIC_HOST:-}` now. Unset, the nginx template renders a `server_name`
+the image will not accept and `proxy` fails to start — the same error, at the
+only moment it is the right one. Verified by rendering
+`docker compose config` in an isolated project directory with the variable
+genuinely unset: exit 0, no interpolation error, and `config --quiet` still
+clean in the repo with it set.
+
+**`PUBLIC_HOST` is a bare hostname, and it is easy to read as a URL.** It
+becomes nginx's `server_name` and certbot's `-d`; a scheme, port or path is
+rejected by both. `roadrunner.cs.wcupa.edu`, never
+`http://roadrunner.cs.wcupa.edu/safety/`. The path prefix is a property of the
+vhost in front of the app (`DEPLOY.md` 5d), not of this value — and on that path
+the `public` profile is unused, so the right setting there is to leave it unset.
+`.env.example` now says all of this at the key.
+
+**Found by deploying, not by review.** `docker compose config` on a machine
+whose `.env` happens to set `PUBLIC_HOST` is silent about it, which is why the
+previous commit shipped it.
 
 ### Serve the app under a path prefix, and drop the `:8443` vhost
 

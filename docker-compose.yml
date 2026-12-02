@@ -215,7 +215,17 @@ services:
     restart: unless-stopped
     environment:
       # Substituted into the template at start by the image's own entrypoint.
-      PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST in .env, e.g. ryanfioserver.ddns.net}
+      #
+      # Deliberately NOT ${PUBLIC_HOST:?...}. Compose interpolates the whole
+      # file before it looks at profiles, so a required variable here fails
+      # every command in the project -- `up -d api`, `logs`, `ps` -- on a
+      # deployment that never starts this service. Unset, the template renders
+      # a server_name nginx will not accept and the proxy fails to start, which
+      # is the same error at the only moment it is the right one.
+      #
+      # A hostname, not a URL: no scheme, no port, no path. It becomes nginx's
+      # server_name and certbot's -d, and both reject anything else.
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
     ports:
       # The public ports. 80 is not optional even if you only want HTTPS:
       # Let's Encrypt's HTTP-01 renewal arrives there, and the server block
