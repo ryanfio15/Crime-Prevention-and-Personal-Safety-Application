@@ -22,7 +22,15 @@ order the work was done in.
 2. **Download every resource, package and requirement needed to compose the
    containers.** Nothing hand-placed, nothing assumed already present.
 3. **Document each required component, and how to install it, in `DEPLOY.md`.**
-   `DEPLOY.md` is for a bare Linux server and stays short.
+   `DEPLOY.md` was for a bare Linux server and stayed short. **It now covers
+   Windows too** — Windows Server 2022/2025 via WSL 2 with the engine inside the
+   distro, and Windows 10/11 Pro via Docker Desktop — because the Linux-only
+   scope was a property of the original brief, not of the stack. The sections
+   are platform-split so the shared middle is written once: section 1 is the
+   runtime per platform (1a/1b/1c), sections 2–4 and 6 are identical
+   everywhere, and only TLS (5) and scheduling (7) fork again. The TLS
+   subsection letters `5a`–`5d` are load-bearing — this file cites them nine
+   times — so section 5 keeps its number whatever else moves.
 4. **Get the site running with all containers live** before documenting anything
    as working.
 5. **Run the unit tests and record their context here** — which exist, which
@@ -109,8 +117,18 @@ plain `docker compose up -d` binds nothing beyond loopback and the machine stays
 invisible from the network.
 
 TLS is terminated either by the `proxy` container (`DEPLOY.md` 5a, and the only
-option on Windows) or by host nginx on a Linux server (`DEPLOY.md` 5b). Either
-way nothing but the proxy is reachable from outside.
+self-contained option on Windows — `certbot --nginx` and systemd do not exist
+there) or by host nginx on a Linux server (`DEPLOY.md` 5b). Either way nothing
+but the proxy is reachable from outside.
+
+On Windows the images still run on Linux, in the WSL 2 kernel: Docker Desktop
+provides it on Windows 10/11 Pro, and on Windows Server — where **Docker
+Desktop is not supported at all** — the engine is installed inside the WSL
+distribution instead (`DEPLOY.md` 1b). The one thing with no Linux equivalent
+is getting traffic *into* that VM: WSL's default NAT forwards `localhost` to
+the host but nothing from the network, so a public deployment needs either
+`networkingMode=mirrored` or a `netsh interface portproxy` re-applied at every
+boot, because the VM's address changes.
 
 ## 2. Necessary components
 
@@ -604,6 +622,81 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### `DEPLOY.md` covers Windows as well as Linux
+
+- **Branch:** `public-profile-and-shared-host-vhost`, on top of `9b953ae`,
+  pushed to `main`.
+- **Scope:** `DEPLOY.md` (381 → 658 lines), this file. **Documentation only** —
+  no script, config or application change, and nothing in the repository behaves
+  differently because of this commit.
+
+`DEPLOY.md` was Linux-only by brief (rule 3, now amended). It is now
+platform-split, and the split is the point: **the images are Linux containers,
+so Windows runs them in the WSL 2 kernel** and from there the clone, the build,
+`safety.bootstrap` and the smoke check are the same text. Section 1 is the
+runtime per platform, sections 2–4 and 6 are shared, and only TLS and
+scheduling fork again.
+
+**Renumbered carefully.** Adding the runtime section pushed everything down one,
+which would have broken the nine `DEPLOY.md 5a`–`5d` citations in this file (and
+`readme.md`'s). So the old requirements section absorbed the runtime install as
+`1a`/`1b`/`1c` and every later number stayed put: TLS is still 5, tiles still 4,
+`smoke.sh` still 6. Worth knowing before adding another section — the letters
+are load-bearing.
+
+**The decisive fact, and it is not obvious.** **Docker Desktop is not supported
+on Windows Server** — Docker's own requirements say so in as many words. So the
+server path cannot be "install Docker Desktop": it is `wsl --install` (one line
+on Server 2022/2025), `[boot] systemd=true` in `/etc/wsl.conf` so the engine can
+run as a service, then the *same* Ubuntu `apt` sequence from 1a run **inside the
+distro**. Windows 10/11 Pro with Docker Desktop is a separate subsection,
+because that is a different product with different failure modes.
+
+**Three Windows-only problems the Linux path never has**, all recorded in 1b/1c:
+
+- **Nothing starts.** A WSL distro does not run until something starts it, and
+  Docker Desktop starts at *sign-in*, not at boot — so an unattended reboot
+  leaves the site down until somebody logs in. 1b registers a Task Scheduler job
+  at system startup, as `SYSTEM`, that starts the distro, the daemon and the
+  stack in one command.
+- **Nothing outside can reach it.** WSL's default NAT makes a published port
+  answer on the host's `localhost` but not from the network at all, so the
+  firewall can be wide open and the site still unreachable. Either
+  `networkingMode=mirrored` (documented for Windows 11 22H2+; verify it on your
+  Server build) or `netsh interface portproxy` — and the proxy has to be
+  re-applied every boot, because the VM's address changes.
+- **WSL shuts itself down.** `instanceIdleTimeout` defaults to 15 s of idle, and
+  the VM takes half the host's RAM. 1b sets `-1` and a fixed `memory=`.
+
+**`deploy/valhalla/fetch.sh` does not work on Windows, and now there is an
+answer.** Its atomic `current` symlink swap is the part NTFS will not carry. The
+Windows tile instructions use `deploy/railway/fetch-tiles.sh` instead — written
+for the Railway build stage, but it is just a verified downloader with no
+symlinks, no root and no Docker — and point `VALHALLA_DATA_DIR` (already read by
+`docker-compose.yml:100`, already documented at `.env.example:143`) at the
+directory it fills. What that loses is the pre-swap smoke test and the
+keep-previous rollback, so section 6 now also checks
+`/api/v1/directions/status`.
+
+**One reframe worth having in writing:** the *(measured)* 2026-11-24 figures were
+taken on **Docker Desktop for Windows with a Linux engine**, not on a Linux
+server — that was already in this file's deviations, but `DEPLOY.md` had read as
+though Linux were the tested path. It now says which platform each claim comes
+from, and section 8 is the list.
+
+**Verified:** `VALHALLA_DATA_DIR` is read by compose and documented in
+`.env.example`; `deploy/lib/smoke.sh` does use `curl` and `jq`; Docker Desktop's
+`docker.exe` is where the Task Scheduler example says; this host reports engine
+29.8.1 / Compose v5.5.1 / WSL 2 with Ubuntu. Docker's "not supported on server
+versions of Windows" and Microsoft's `wsl --install` on Server 2022/2025,
+`[boot] systemd=true`, `instanceIdleTimeout` and `networkingMode=mirrored` were
+read from the current vendor docs, not recalled.
+
+**Not verified: the whole of 1b.** No Windows Server, no WSL-hosted engine, no
+startup task and no port proxy has been run. It is a plan assembled from vendor
+documentation plus this project's own Windows measurements, and both `DEPLOY.md`
+section 8 and the platform table say so in those words.
 
 ### Fix the Railway mount path, generate the API's domain, document every OS
 

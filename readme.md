@@ -10,7 +10,8 @@ self-hosted Valhalla routing service, with nginx in front for TLS.
 | Document | Read it for |
 |---|---|
 | **this README** | What the system is, how it is put together, configuration, local development, troubleshooting, known gaps |
-| [DEPLOY.md](DEPLOY.md) | Deploying on a bare Linux server: requirements, host packages, first load, routing tiles, nginx and TLS |
+| [DEPLOY.md](DEPLOY.md) | Deploying on a bare server, Linux **or** Windows: the runtime per platform, first load, routing tiles, nginx and TLS |
+| [railway.md](railway.md) | Deploying the same stack to Railway in one command, with the cities as arguments — no server to own |
 | [CLAUDE.md](CLAUDE.md) | The authoritative component inventory, the end-to-end HTTP verification, the test-suite breakdown, and the Git record of what changed and why |
 | [docs/DESIGN.md](docs/DESIGN.md) | The original system design document — the requirements spec the `F4`–`F20` and `S6`/`S13` identifiers in the code comments refer to |
 
@@ -148,7 +149,7 @@ docs/DESIGN.md              the original design document
 
 | For | You need |
 |---|---|
-| The server | Any Linux host with Docker Engine 25+ and Compose v2, plus nginx and certbot for TLS. 2 vCPU / 4 GB RAM minimum, 25 GB disk. Full list and the exact apt sequence: [DEPLOY.md](DEPLOY.md#1-requirements) |
+| The server | Any Linux host with Docker Engine 25+ and Compose v2, plus nginx and certbot for TLS — or Windows, where the images run in the WSL 2 kernel (Docker Desktop on 10/11 Pro; the engine inside WSL on Windows Server, which Docker Desktop does not support). 2 vCPU / 4 GB RAM minimum, 25 GB disk. Full list and the exact apt sequence: [DEPLOY.md](DEPLOY.md#1-requirements-and-the-container-runtime) |
 | Local development | Python **3.12**, Docker with Compose v2, Node 22+ for the JS tests, and internet access — there is no offline sample dataset. Optional: `shellcheck` |
 | Access | GitHub push access to the repository. For a public deployment: a domain, and ports 80/443 reachable |
 
@@ -272,8 +273,8 @@ There is no Python or JS linter or formatter configured. Only shell is linted, w
 
 ## 8. Deployment
 
-**[DEPLOY.md](DEPLOY.md)** is the guide: host packages, clone, `.env`, build, `safety.bootstrap`, routing tiles,
-nginx and certbot, and the smoke check. In short:
+**[DEPLOY.md](DEPLOY.md)** is the guide, for Linux and Windows alike: the runtime per platform, clone, `.env`,
+build, `safety.bootstrap`, routing tiles, nginx and certbot, and the smoke check. In short:
 
 ```bash
 sudo docker compose build api
@@ -290,7 +291,7 @@ a deploy depends on routing. With it down, the map and transit directions carry 
 themselves unavailable.
 
 **Nothing is scheduled by the deploy.** Two cron entries cover ongoing operation — `safety.ops` six-hourly to refresh
-data, and `deploy/valhalla/fetch.sh` weekly for tiles. Both are in [DEPLOY.md](DEPLOY.md#7-keeping-data-fresh).
+data, and `deploy/valhalla/fetch.sh` weekly for tiles. Both are in [DEPLOY.md](DEPLOY.md#7-keeping-it-running), with the Task Scheduler equivalents for Windows.
 
 **Updating.** `git pull`, `docker compose build api`, `docker compose run --rm api python -m safety.migrate`, then
 `docker compose up -d api`. Migrations are forward-only and are never undone, so a release must keep working on the
