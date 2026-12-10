@@ -200,7 +200,9 @@ h3-js.umd.js     sha384-ViAXEmpUtfR6LTFA4VPFElyF4q6ysOu7yi4fs2v5udUWy6l162CdHpDx
 
 Required: `Dockerfile`, `docker-entrypoint.sh` (chowns `BRONZE_ROOT`, then drops
 root via `setpriv`), `docker-compose.yml`, `.dockerignore`, `.env.example`,
-`requirements.txt`, `requirements-dev.txt`, `pytest.ini`, `LICENSE`.
+`requirements.txt`, `requirements-dev.txt`, `pytest.ini`, `LICENSE`, and
+`.railwayignore` (what `railway up` leaves out of its upload — the Railway
+deploy below; it was pruned and is back).
 
 Surviving from `deploy/`:
 
@@ -229,11 +231,57 @@ Surviving from `deploy/`:
 - `deploy/lib/smoke.sh` — the end-to-end HTTP check. Section 3 and `DEPLOY.md`
   both depend on it.
 
+**`deploy/railway/` — the second deployment target (7 files, all required).**
+Restored after the prune, which had removed the whole directory with the rest
+of the platform-specific paths; `railway.md` is its guide and the only document
+that describes it. Everything here is additive — no file outside the directory
+depends on it, and the compose deploy is unaffected.
+
+- `up.sh` — the whole deployment in one command: it creates the Railway
+  project, the four services, both volumes and the public domain, sets every
+  variable and every service setting, uploads and builds, and prints the URL.
+  Idempotent: rerun it to update in place. **Cities are arguments** —
+  `up.sh phl chi sea`, or `--all` — because one rolling year of all six is
+  about 7 GB of database and hours of loading, more than a Railway service
+  comfortably holds; with none named it loads `phl` alone. It also sets
+  `SHARD_CITIES` to the chosen list, which is what makes a *subset* hold:
+  migration 006 seeds the registry with `phl` enabled, so without it a
+  Chicago-only deploy would quietly load Philadelphia too (`safety/bootstrap.py`
+  is the only reader of that variable, and it switches off every enabled city
+  the list does not name). Deploy settings that the CLI has no command for go
+  through Railway's GraphQL API via `railway api`, so `railway login` is the
+  only credential.
+- `db.Dockerfile` + `db-init.sh` — the same PostGIS image compose runs, with
+  `PGDATA` in a subdirectory (a fresh Railway volume holds `lost+found`, and
+  `initdb` refuses a non-empty directory) and a first-start script that creates
+  `safety_app`, the non-superuser owner the app connects as. This is the one
+  thing the Railway deploy does better than the compose one, where the API is a
+  superuser.
+- `start-api.sh` — the `api` start command: wait for the database (up to 20
+  minutes, for a first `initdb`), `python -m safety.migrate`, then uvicorn on
+  `$PORT`.
+- `etl_tick.py` — the `etl` worker: a tick at start, then hourly at :20 UTC,
+  each step a subprocess, all of it under the ETL advisory lock. It is the
+  compose deploy's `bootstrap` plus its cron entry in one always-on service,
+  because a Railway volume attaches to one service only and the bronze archive
+  has to belong to whatever runs the pulls.
+- `valhalla.Dockerfile` + `fetch-tiles.sh` — routing with the ~1.1 GB tile
+  release baked into the image at build time (Railway has no init container and
+  no host directory to mount). `fetch-tiles.sh` is new: it replaces
+  `scripts/fetch_valhalla_tiles.py`, which the prune removed, and is not
+  `deploy/valhalla/fetch.sh` — that script's symlink swap, candidate container,
+  restart and rollback are all meaningless inside a build stage. It resolves
+  the newest `valhalla-tiles-*` release through the API rather than GitHub's
+  `/releases/latest`, because the tiles workflow publishes with
+  `--latest=false` on purpose.
+
 Surviving from `.github/workflows/`:
 
-- `ci.yml` — the test gate. Its `shellcheck` and `bash -n` steps enumerate
-  `deploy/k8s/*.sh` and `deploy/railway/*.sh` and must be trimmed to the
-  surviving scripts, or CI goes red on the first push after pruning.
+- `ci.yml` — the test gate. Its `shellcheck` and `bash -n` steps enumerate the
+  surviving scripts by path; a glob that matches nothing fails the step, so the
+  list has to be trimmed with any prune and extended with any new script
+  (`deploy/railway/*.sh` is back in it, and `etl_tick.py` is in the
+  byte-compile).
 - `valhalla-tiles.yml` — builds and publishes the monthly tile release.
   `DEPLOY.md` section 4 has no source of tiles without it.
 
@@ -531,6 +579,14 @@ container-host tile path, superseded by `deploy/valhalla/fetch.sh`.
 (built the ghcr image for Kubernetes and Railway, and asserted the existence of
 files that are now gone).
 
+**Put back since, deliberately.** `deploy/railway/` and `.railwayignore`, with
+`railway.md` as their guide and `deploy/railway/fetch-tiles.sh` written new to
+replace the tile downloader the prune removed (section 2.5). Railway is a
+second deployment target, not a revival of the pruned platform sprawl: four
+services, no cluster, and the city list is an argument because Railway will not
+hold all six. `deploy/k8s/`, `deploy/railway/{TEMPLATE.md,make-template.sh,
+down.sh}`, `deploy/fabric/` and the systemd release machinery stay gone.
+
 **Known consequence, unchanged.** Surviving code comments still cite the removed
 docs: 6 references to `docs/PHASE2.md`, 5 to the old `docs/DEPLOY.md`, 4 to
 `docs/KUBERNETES.md`, 3 to `docs/OPERATIONS.md`, 2 to `docs/DEPLOYMENT.md`
@@ -546,6 +602,116 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### Deploy to Railway in one command, with the cities as arguments
+
+- **Branch:** `public-profile-and-shared-host-vhost`, on top of `2564a16`, then
+  **merged with `origin/main` and pushed to `main`**. See "what this push also
+  landed" at the end of this entry.
+- **Scope:** `deploy/railway/` (7 files, new), `railway.md` (new),
+  `.railwayignore` (new), `.github/workflows/ci.yml`, `.gitattributes`,
+  `.gitignore`, this file. **No application code, no schema, no frontend.**
+
+A second deployment target, additive: nothing outside `deploy/railway/` depends
+on it and the compose deploy is untouched. One command creates the project, the
+four services, both volumes, every variable and setting, and the public domain:
+`deploy/railway/up.sh phl chi sea`.
+
+**Most of this is restored from before the prune, not newly written.** The
+directory was deleted whole in `448fd1b` (section 5), so `git show
+448fd1b^:deploy/railway/<file>` is the original of `up.sh`, `db.Dockerfile`,
+`db-init.sh`, `start-api.sh`, `etl_tick.py` and `valhalla.Dockerfile`, and
+`git show 448fd1b^:docs/RAILWAY.md` is the long-form document `railway.md`
+replaces. That history also holds what was *not* restored and should stay gone:
+`make-template.sh`, `TEMPLATE.md`, `down.sh`, and `up.sh`'s `--github` mode
+(the one-click template it existed to generate is not being maintained; the
+teardown is one `railway delete`, which `railway.md` gives). Those originals
+were verified against Railway CLI 5.74.0 and the live GraphQL schema on
+2026-11-14/16; that is why the GraphQL in `up.sh` is left alone.
+
+**The city argument, and the trap under it.** Railway will not comfortably hold
+all six cities — about 7 GB of database and hours of loading — so the city list
+is an argument rather than a constant: bare ids (`up.sh phl chi sea`), repeated
+`--city`, a comma list, or `--all`; validated against the six, deduped, and
+re-sorted into the canonical order so a rerun that names them differently does
+not look like a change. No cities named loads `phl` alone. `--months <n>`
+shortens the first load, `--no-routing` drops the ~1.1 GB Valhalla build.
+
+**A subset does not hold by itself.** `db/migrations/006_seed_source_registry.sql`
+seeds the registry with `phl` **enabled** and the other five disabled, so on a
+deployment of, say, `chi` alone, the worker's first tick would find Philadelphia
+switched on and load a year of it too — silently, since nothing is wrong, just
+more data than was asked for. `up.sh` therefore sets **`SHARD_CITIES`** on the
+`etl` service to the same list as `BOOTSTRAP_CITIES`. `safety/bootstrap.py:123`
+is the only reader of that setting in the codebase: it switches off every
+enabled city the list does not name. Harmless with one database, because
+`DB_SHARDS` is unset and `safety/shards.py` is never involved — it reads
+`db_shards`, not `shard_cities`. Change the two variables together or the
+subset leaks.
+
+**`fetch-tiles.sh` is the one genuinely new file.** The tiles have to get into
+the `valhalla` image at build time (Railway has no init container and no host
+directory to mount), and the script that used to do it,
+`scripts/fetch_valhalla_tiles.py`, was removed in the prune.
+`deploy/valhalla/fetch.sh` is not a substitute: everything it does past the
+download — the lock, the candidate container, the smoke test, the atomic
+symlink swap, the restart, the rollback, the rejected-release list — is
+meaningless inside a build stage. The new script is curl, jq and sha256sum
+only. Two things in it that are easy to get wrong:
+
+- **Resolve the tag through the API, never `/releases/latest`.**
+  `.github/workflows/valhalla-tiles.yml` publishes with `--latest=false` on
+  purpose (tiles are a data drop, not a version of the app), so
+  `/releases/latest/download/…` hands back an application release or a 404.
+- **The release carries exactly three assets** and `SHA256SUMS` covers two of
+  them (`deploy/valhalla/build.sh:281` — `valhalla_tiles.tar`, `valhalla.json`;
+  not `cities.txt`, which is an artifact and not published). So a plain
+  `sha256sum -c SHA256SUMS` in the download directory is right, and adding a
+  fourth file to the download would break it.
+
+**Two corrections made while writing the document.** `python -m safety.etl.run
+prune --all` means *all cities*, not "all of one city's data" — there is no
+one-command city delete, and `/api/v1/cities` keeps listing a city for as long
+as it has a `gold.city_snapshot` row, so a city switched off stays on the map,
+frozen, until the rolling year ages it out. `railway.md` says that instead.
+And `.gitattributes` gained `*.Dockerfile text eol=lf`: the existing
+`Dockerfile` line matches that name exactly, not `db.Dockerfile`, and a `RUN`
+line checked out with CRLF fails inside the build the same opaque way
+`docker-entrypoint.sh` does.
+
+**CI.** `deploy/railway/*.sh` is back in the `bash -n` and `shellcheck` steps
+and `etl_tick.py` is in the byte-compile. The lint steps enumerate paths, so a
+glob matching nothing fails the step — that is why they have to be edited with
+every prune and every new script.
+
+**Verified:** argument parsing, validation, dedupe, ordering and the defaults,
+against a stand-in `railway` CLI; the jq variable payloads for all three
+services; `bash -n` on every deploy script and `compileall` on `etl_tick.py`;
+`fetch-tiles.sh` end to end against the live release
+`valhalla-tiles-20261206` with the 1.1 GB tar stubbed — the lookup resolved,
+both small assets downloaded and verified, and a corrupt tar was correctly
+rejected as a checksum mismatch.
+
+**Not verified, plainly.** Nothing ran against a live Railway project: no
+project was created, no image built, no 1.1 GB download performed, and the
+`valhalla` build stage has never been executed. `shellcheck` could not be run
+locally either (no binary on this host), so the lint step it was just added to
+is first exercised by CI. `railway.md` ends with this same list, for whoever
+deploys it.
+
+**What this push also landed.** The three commits the entries below describe as
+unmerged — `3c08889`, `ffdc88b`, `2564a16` (the `public` profile, the
+path-prefix fix, the `PUBLIC_HOST` interpolation fix) — went to `origin/main`
+with this one. Their "unmerged" notes are historical from here on, and the
+correction in the entry below about `origin/main` still being at `9f4081e` is
+discharged.
+
+It is a **merge**, not a fast-forward: `origin/main` had moved to `4d8c21e`
+(PR #30, `docs/Technical_Documentation_v3.2.pdf` — a PDF and nothing else)
+while this work was in progress, so the branch was merged with it and the merge
+pushed to `main`. No conflict and no overlap with anything here; the only
+reason it is worth recording is that `main`'s history is not linear across this
+point, so `git log --first-parent main` is the readable view.
 
 ### Stop the `public` profile's hostname gating every other command
 

@@ -8,7 +8,5 @@ __pycache__/
 # not in version control). Regenerate with `python -m safety.etl.run backfill`.
 data/
 
-# This checkout's Railway projects (deploy/railway/up.sh, make-template.sh).
+# This checkout's link to its Railway project (deploy/railway/up.sh; railway.md).
 deploy/railway/.project-id
-deploy/railway/.template-project-id
-deploy/railway/.template-draft.json

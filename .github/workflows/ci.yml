@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Byte-compile
-        run: python -m compileall -q safety
+        run: python -m compileall -q safety deploy/railway/etl_tick.py
       # Importing the entry points catches a missing dependency or a broken
       # module-level statement that compileall cannot see.
       - name: Import entry points
@@ -99,9 +99,9 @@ jobs:
       # One file per bash -n: given several, it parses the first and treats the
       # rest as that script's arguments.
       - name: Deploy scripts parse
-        run: for f in deploy/lib/smoke.sh deploy/valhalla/*.sh; do bash -n "$f"; done
+        run: for f in deploy/lib/smoke.sh deploy/valhalla/*.sh deploy/railway/*.sh; do bash -n "$f"; done
       - name: Shellcheck deploy scripts
-        run: shellcheck deploy/lib/smoke.sh deploy/valhalla/*.sh
+        run: shellcheck deploy/lib/smoke.sh deploy/valhalla/*.sh deploy/railway/*.sh
       - name: Migrate
         run: |
           out=$(python -m safety.migrate)

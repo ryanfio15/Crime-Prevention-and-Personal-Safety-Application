@@ -1,0 +1,16 @@
+# What `railway up` (deploy/railway/up.sh) leaves out of the upload. It already
+# skips what .gitignore lists; these are the large or private things .gitignore
+# does not cover. Same syntax as .gitignore.
+#
+# Careful: db/migrations, reference/ and web/ must stay in -- the image reads
+# all three at runtime (see .dockerignore).
+
+# Local data and environments.
+data/
+.venv/
+.env
+node_modules/
+.pytest_cache/
+
+# This checkout's link to its Railway project.
+deploy/railway/.project-id

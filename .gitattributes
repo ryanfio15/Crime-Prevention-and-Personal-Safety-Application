@@ -5,4 +5,9 @@
 # the shell is looking for an interpreter named "/bin/sh\r".
 *.sh text eol=lf
 Dockerfile text eol=lf
+# Same reasoning for the Railway service images (deploy/railway/*.Dockerfile):
+# `Dockerfile` above matches that name exactly, not a suffixed one, and a RUN
+# line checked out with CRLF fails inside the build with the same kind of
+# opaque error.
+*.Dockerfile text eol=lf
 
