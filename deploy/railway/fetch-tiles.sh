@@ -43,6 +43,12 @@ done
 
 # An Authorization header only when there is a token: an empty one is rejected
 # outright by the API, which would turn a public repository into a 401.
+#
+# Expanded below as ${auth[@]+"${auth[@]}"}, not "${auth[@]}": under `set -u`,
+# bash 3.2 -- which is what /bin/bash still is on macOS -- treats an empty
+# array as an unbound variable and aborts. Bash 4.4 and later do not, so this
+# only shows up for someone running the script by hand on a Mac rather than in
+# the build stage.
 auth=()
 if [[ -n ${GITHUB_TOKEN:-} ]]; then
     auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
@@ -50,7 +56,7 @@ fi
 
 if [[ $tag == latest || -z $tag ]]; then
     log "resolving the newest valhalla-tiles-* release in $repo"
-    tag=$(curl -fsSL "${auth[@]}" \
+    tag=$(curl -fsSL ${auth[@]+"${auth[@]}"} \
         "https://api.github.com/repos/$repo/releases?per_page=30" | jq -r '
         [.[] | select((.tag_name | startswith("valhalla-tiles-")) and (.draft | not)
                       and (.prerelease | not) and .author.login == "github-actions[bot]")]
@@ -66,7 +72,7 @@ for asset in "${assets[@]}"; do
     # --retry: a 1.1 GB transfer is long enough that one reset connection
     # should not cost the whole image build.
     curl -fL --retry 3 --retry-delay 5 --retry-connrefused \
-        "${auth[@]}" \
+        ${auth[@]+"${auth[@]}"} \
         -o "$asset" "https://github.com/$repo/releases/download/$tag/$asset" \
         || die "could not download $asset from release $tag"
 done

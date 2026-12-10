@@ -43,7 +43,11 @@
 # In CI or anywhere without a browser login, export RAILWAY_API_TOKEN (an
 # account token from railway.com/account/tokens) instead; the CLI uses it.
 #
-# Requires: railway (CLI), curl, jq, openssl.
+# Requires: railway (CLI), curl, jq, openssl, and bash -- not sh. Nothing here
+# needs bash 4, so macOS's /bin/bash (3.2) runs it; on Windows it is the
+# bash.exe Git for Windows installs (`railway.md`, "How to run the script").
+# Empty arrays are therefore never expanded bare under `set -u`, which 3.2
+# treats as an unbound variable.
 
 # shellcheck disable=SC2016  # GraphQL queries: the $vars are GraphQL's, not the shell's.
 set -euo pipefail
@@ -94,15 +98,19 @@ add_cities() {
     done
 }
 
+# An option that takes a value, with none after it: `shift 2` would fail and
+# `set -e` would exit silently, which reads like a crash.
+needs_value() { [[ $# -ge 2 ]] || die "$1 needs a value (try --help)"; }
+
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --name) name=$2; shift 2 ;;
-        --workspace) workspace=$2; shift 2 ;;
+        --name) needs_value "$@"; name=$2; shift 2 ;;
+        --workspace) needs_value "$@"; workspace=$2; shift 2 ;;
         --no-routing) routing=0; shift ;;
         --config-only) deploy=0; shift ;;
-        --months) months=$2; shift 2 ;;
+        --months) needs_value "$@"; months=$2; shift 2 ;;
         --all | --all-cities) add_cities "${ALL_CITIES[*]}"; shift ;;
-        --city | --cities) add_cities "$2"; shift 2 ;;
+        --city | --cities) needs_value "$@"; add_cities "$2"; shift 2 ;;
         --city=* | --cities=*) add_cities "${1#*=}"; shift ;;
         -h | --help) usage 0 ;;
         -*) die "unknown option: $1 (try --help)" ;;
@@ -274,7 +282,14 @@ if [[ $routing == 1 ]]; then
     valhalla_id=$(ensure_service valhalla)
 fi
 
-ensure_volume db "$db_id" /var/lib/postgresql/data
+# /db, not the image's own /var/lib/postgresql/data: Railway rejects a mount
+# path anywhere under /var with `BAD_USER_INPUT: Invalid mount path` (measured
+# 2026-12-10 against the live API -- /var/lib/postgresql/data, /var/lib/postgresql
+# and /var/lib are all refused; /data and /db are accepted). db.Dockerfile
+# therefore sets PGDATA=/db/pgdata. Change the two together, and never change
+# them on a deployment that already has data: Postgres would initdb an empty
+# directory and the old one would just sit there unused.
+ensure_volume db "$db_id" /db
 ensure_volume etl "$etl_id" /data
 
 # --- variables ---------------------------------------------------------------
@@ -409,6 +424,43 @@ if [[ $routing == 1 ]]; then
     }'
 fi
 
+# --- public URL --------------------------------------------------------------
+
+# The api service's public hostname, created if it has none. Railway generates
+# a *.up.railway.app name on request; targetPort has to be the port the app
+# listens on (PORT=8080, set above), because a service with no deployment yet
+# has nothing for Railway to infer it from.
+#
+# Asked for BEFORE the builds, not after, so the address is on screen even if a
+# build then fails -- and so the site is reachable the moment the api service
+# passes its health check. Creating it is idempotent: an existing domain is
+# returned rather than duplicated, which is what makes a rerun safe.
+ensure_domain() {
+    local existing created
+    existing=$(gql_try 'query($p: String!, $e: String!, $s: String!) {
+                 domains(projectId: $p, environmentId: $e, serviceId: $s) { serviceDomains { domain } } }' \
+        "$(jq -nc --arg p "$project_id" --arg e "$env_id" --arg s "$api_id" '{p: $p, e: $e, s: $s}')" \
+        | jq -r '.domains.serviceDomains[0].domain // empty' 2> /dev/null || true)
+    if [[ -n $existing ]]; then
+        printf '%s\n' "$existing"
+        return 0
+    fi
+    created=$(gql_try 'mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }' \
+        "$(jq -nc --arg e "$env_id" --arg s "$api_id" '{input: {environmentId: $e, serviceId: $s, targetPort: 8080}}')" \
+        | jq -r '.serviceDomainCreate.domain // empty' 2> /dev/null || true)
+    printf '%s\n' "$created"
+}
+
+log "public URL"
+domain=$(ensure_domain)
+if [[ -n $domain ]]; then
+    echo "    https://$domain"
+else
+    # Not fatal: the builds are worth starting anyway, and the domain is tried
+    # again once they are done.
+    echo "    could not get a domain yet; trying again after the builds" >&2
+fi
+
 # --- deploy ------------------------------------------------------------------
 
 # deploy_service NAME WHAT: upload the working tree and build that service.
@@ -432,24 +484,18 @@ if [[ $deploy == 1 ]]; then
     deploy_service etl "worker, a tick now and then hourly at :20"
 fi
 
-# --- public URL --------------------------------------------------------------
+# --- what you got ------------------------------------------------------------
 
-log "public URL"
-domain=$(gql_try 'query($p: String!, $e: String!, $s: String!) {
-           domains(projectId: $p, environmentId: $e, serviceId: $s) { serviceDomains { domain } } }' \
-    "$(jq -nc --arg p "$project_id" --arg e "$env_id" --arg s "$api_id" '{p: $p, e: $e, s: $s}')" \
-    | jq -r '.domains.serviceDomains[0].domain // empty' 2> /dev/null || true)
+# One more try, for the case where the domain could not be created before the
+# builds (a brand-new service Railway was not ready to name yet).
 if [[ -z $domain ]]; then
-    domain=$(gql 'mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }' \
-        "$(jq -nc --arg e "$env_id" --arg s "$api_id" '{input: {environmentId: $e, serviceId: $s, targetPort: 8080}}')" \
-        | jq -r '.serviceDomainCreate.domain')
+    domain=$(ensure_domain)
 fi
 
 cat << EOF
 
 Done.
 
-  Site:     https://$domain
   Project:  https://railway.com/project/$project_id
   Cities:   $cities
 
@@ -461,5 +507,25 @@ map as soon as its own load finishes.
   Site logs:       railway logs --service api
   Run a tick now:  railway restart --service etl --yes
   City status:     railway ssh --service api -- python -m safety.etl.run status
-  Take it down:    railway delete --project $project_id
+  Take it down:    railway delete --project $project_id --yes
 EOF
+
+# The address last, on its own, because it is the one line anybody actually
+# wants off this screen -- and the last line is what survives a terminal full
+# of build output. The api service answers as soon as its health check passes,
+# which is a minute or two after its build, so a click straight away may still
+# be waiting on the deployment.
+if [[ -n $domain ]]; then
+    cat << EOF
+
+  Open the site:  https://$domain
+
+EOF
+else
+    cat << 'EOF'
+
+  No public domain yet. Generate one with:
+      railway domain --service api --port 8080
+
+EOF
+fi

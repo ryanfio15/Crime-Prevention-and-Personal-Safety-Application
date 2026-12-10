@@ -8,9 +8,14 @@
 
 FROM postgis/postgis:17-3.5
 
-# A subdirectory of the volume, not its root: a fresh Railway volume is not
-# empty (lost+found), and initdb refuses a non-empty data directory.
-ENV PGDATA=/var/lib/postgresql/data/pgdata \
+# The volume is mounted at /db, not at the image's own
+# /var/lib/postgresql/data: Railway refuses a mount path under /var outright
+# (`Invalid mount path`, measured 2026-12-10). deploy/railway/up.sh creates it
+# at /db and this has to agree with it.
+#
+# And a *subdirectory* of the mount, not its root: a fresh Railway volume is
+# not empty (lost+found), and initdb refuses a non-empty data directory.
+ENV PGDATA=/db/pgdata \
     TZ=UTC \
     PGTZ=UTC
 

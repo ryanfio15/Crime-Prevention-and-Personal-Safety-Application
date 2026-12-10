@@ -11,71 +11,173 @@ railway login
 deploy/railway/up.sh phl chi            # the cities you want, one per argument
 ```
 
-Everything below is the long version of those two lines.
+Everything below is the long version of those two lines. It works the same on
+**macOS**, **Linux** and **Windows**; only the install step and how you invoke
+the script differ, and both are spelled out per platform.
 
 ---
 
 ## 1. Install what it needs
 
-| Tool | Why | Install |
-|---|---|---|
-| `git` | the checkout, and `bash.exe` on Windows | `winget install Git.Git` |
-| Node + npm | the Railway CLI installs through it | `winget install OpenJS.NodeJS.LTS` |
-| `jq` | the script reads Railway's answers with it | `winget install jqlang.jq` |
-| Railway CLI | everything else | `npm install -g @railway/cli` |
+Four things: `git`, the Railway CLI, `jq`, and a bash shell. `curl` and
+`openssl` are also used and are already present on all three platforms.
 
-`curl` and `openssl` are also required and both come with Git for Windows.
-On Linux or macOS use your package manager instead; nothing else differs.
+### macOS
 
-**Close the terminal and open a new one after installing** — a window that was
-already open does not see the new `PATH`, and that is almost always what a
-"command not found" right after installing means.
+```bash
+# Homebrew itself, if you do not have it: https://brew.sh
+brew install git jq
+brew install railway                    # the Railway CLI
+```
 
-Then get the code:
+No Node needed with Homebrew. If you would rather not use Homebrew, either of
+these also works:
+
+```bash
+bash <(curl -fsSL railway.com/install.sh)   # installs the CLI into ~/.railway/bin
+npm i -g @railway/cli                       # needs Node 16+
+```
+
+macOS ships a bash shell at `/bin/bash`, so the deploy script runs as-is. It
+is bash **3.2**, which is ancient but sufficient — the script is written not to
+need anything newer. `curl` and `openssl` (LibreSSL) are built in.
+
+### Linux
+
+```bash
+# Debian / Ubuntu
+sudo apt update && sudo apt install -y git jq curl
+
+# Fedora / RHEL
+sudo dnf install -y git jq curl
+
+# Arch
+sudo pacman -S git jq curl
+```
+
+Then the CLI, whichever you prefer:
+
+```bash
+bash <(curl -fsSL railway.com/install.sh)   # installs into ~/.railway/bin
+npm i -g @railway/cli                       # needs Node 16+
+brew install railway                        # if you use Homebrew on Linux
+```
+
+If you install with the script, make sure `~/.railway/bin` is on your `PATH`.
+
+### Windows
+
+Install each of these from PowerShell, then **close the window and open a new
+one** — installers change `PATH`, and a window that was already open does not
+see it. A "not recognized as the name of a cmdlet" error right after installing
+is almost always this.
+
+```powershell
+winget install Git.Git                  # git, and the bash.exe that runs the script
+winget install jqlang.jq                # jq is NOT part of Git for Windows
+winget install OpenJS.NodeJS.LTS        # Node, which the CLI installs through
+npm install -g @railway/cli             # the Railway CLI
+```
+
+`scoop install railway` works instead of the npm route if you use Scoop.
+`curl` and `openssl` come with Git for Windows.
+
+> **If npm refuses to run the CLI's install script**, with
+> `1 package has install scripts not yet covered by allowScripts`, that
+> postinstall step is what downloads the actual `railway.exe` — allow it and
+> reinstall:
+>
+> ```powershell
+> npm config set allow-scripts=@railway/cli --location=user
+> npm install -g @railway/cli
+> ```
+>
+> Then check it worked with `railway --version`.
+
+### Check it, on any platform
+
+```bash
+git --version
+railway --version        # tested with 5.74.0 and 5.80.2
+jq --version
+```
+
+Three version numbers and you are ready. Then get the code:
 
 ```bash
 git clone https://github.com/ryanfio15/Crime-Prevention-and-Personal-Safety-Application.git
 cd Crime-Prevention-and-Personal-Safety-Application
 ```
 
-Run every command below from that directory.
+Run every command below from that directory. `railway logs` and friends need
+the project link that `up.sh` leaves there.
 
-> **On Windows**, run the deploy script through Git's bash — PowerShell cannot
-> run a shell script itself:
->
-> ```powershell
-> $bash = "C:\Program Files\Git\bin\bash.exe"
-> & $bash deploy/railway/up.sh phl chi
-> ```
->
-> `Test-Path $bash` must print `True`. Everything after `& $bash <script>` is
-> passed to the script untouched, and any variable you set with `$env:` reaches
-> it. In a Git Bash window, or on Linux and macOS, drop the `& $bash` prefix.
+## 2. How to run the script, per platform
 
-## 2. Log in
+The deploy is a bash script. On macOS and Linux that is nothing to think about.
+
+**macOS and Linux** — run it directly:
 
 ```bash
-railway login          # opens a browser; --browserless on a machine without one
-railway whoami         # check it is the account that should own the project
+deploy/railway/up.sh phl chi
+```
+
+**Windows** — PowerShell cannot run a `.sh` itself, so hand it to the
+`bash.exe` that Git for Windows installs:
+
+```powershell
+$bash = "C:\Program Files\Git\bin\bash.exe"
+Test-Path $bash                              # must print True
+& $bash deploy/railway/up.sh phl chi
+```
+
+`&` is PowerShell's "run this program" operator, and everything after
+`& $bash <script>` is passed through untouched — all the options below work
+unchanged. Any variable you set with `$env:` reaches the script too. `$bash`
+lasts only for that window; set it again in a new one. In a **Git Bash** window
+(right-click the repo folder → *Open Git Bash here*) drop the `& $bash` prefix
+and use the macOS/Linux form.
+
+Nothing here needs WSL or a Linux VM. If `railway` is not found from inside Git
+Bash, add `%APPDATA%\npm` to your `PATH`, or run `railway login` from
+PowerShell — the login is stored per user, so the script finds it either way.
+
+Two things that do not work anywhere:
+
+- `sh deploy/railway/up.sh` — it is a bash script (arrays, `[[ ]]`) and fails
+  under plain `sh`. Run the file, or call `bash` explicitly.
+- Running it from inside `deploy/railway/`. The script finds the repository
+  root itself, but the Railway project link it leaves behind belongs in the
+  directory you run it from.
+
+## 3. Log in
+
+```bash
+railway login                # opens a browser
+railway login --browserless  # a server or SSH session with no browser
+railway whoami               # check it is the account that should own the project
 ```
 
 That login is the whole credential — there is no token to create or paste. Two
 exceptions:
 
-- **No browser (CI, a server):** export `RAILWAY_API_TOKEN`, an *account* token
+- **CI, or no browser at all:** export `RAILWAY_API_TOKEN`, an *account* token
   from [railway.com/account/tokens](https://railway.com/account/tokens).
 - **`RAILWAY_TOKEN` already set** (from a Railway CI snippet): unset it. It is a
   *project* token and cannot create projects or services, so `up.sh` stops
-  before it changes anything and tells you to clear it.
+  before it changes anything and tells you to clear it. `unset RAILWAY_TOKEN`
+  on macOS and Linux; `Remove-Item Env:RAILWAY_TOKEN` in PowerShell.
 
 The account needs a payment method: the database and the API are always on.
 
-## 3. Deploy
+## 4. Deploy
 
 ```bash
 export SOCRATA_APP_TOKEN=...            # optional, faster first load; skip if you have none
 deploy/railway/up.sh phl chi
 ```
+
+In PowerShell that first line is `$env:SOCRATA_APP_TOKEN = "..."`.
 
 Pick cities by passing their ids, in any order, as separate arguments:
 
@@ -106,22 +208,37 @@ Other options:
 | `--workspace <id>` | Railway workspace for a new project |
 
 The script runs for 10–20 minutes and prints a `==>` heading per stage:
-project, services, variables, service settings, a build per service, then the
-public URL. It ends with `Done.` and the site's address. **If it stops before
-`Done.`, nothing further runs on its own** — fix what it printed and run the
-same command again. A rerun picks up the same project and skips whatever
-already exists.
+project, services, variables, service settings, **public URL**, then a build
+per service. It finishes with `Done.`, a summary, and the site's address as the
+very last line:
+
+```
+  Open the site:  https://safety-map-production-1a2b.up.railway.app
+```
+
+**You do not have to create a domain yourself.** The script asks Railway to
+generate the `*.up.railway.app` address for the `api` service, and does it
+*before* the builds, so the address is on screen even if a build fails and the
+site is reachable the moment `api` passes its health check. On a rerun the
+existing domain is reused, never duplicated. Clicking it in the first minute or
+two may still show Railway's "deployment in progress" page; that is the health
+check, not a failure.
+
+**If the script stops before `Done.`, nothing further runs on its own** — fix
+what it printed and run the same command again. A rerun picks up the same
+project and skips whatever already exists, so an interrupted deploy is safe to
+resume.
 
 It creates four services, two volumes and one domain:
 
 | Service | Built from | Volume | Public |
 |---|---|---|---|
-| `db` | `deploy/railway/db.Dockerfile` — PostGIS 17-3.5, app role `safety_app` | `/var/lib/postgresql/data` | no |
+| `db` | `deploy/railway/db.Dockerfile` — PostGIS 17-3.5, app role `safety_app` | `/db` (`PGDATA=/db/pgdata`) | no |
 | `api` | `Dockerfile` — waits for the database, migrates, serves the site and API | — | **yes** |
 | `valhalla` | `deploy/railway/valhalla.Dockerfile` — routing, tiles in the image | — | no |
 | `etl` | `Dockerfile` — `etl_tick.py --loop`, a tick at start then hourly at :20 UTC | `/data` (bronze snapshots) | no |
 
-## 4. Watch it come up
+## 5. Watch it come up
 
 ```bash
 railway logs --service db          # "database system is ready to accept connections"
@@ -135,20 +252,22 @@ Ctrl+C only closes the log view; it never stops a service. Expect, over roughly
 `api` logs `database not ready (attempt N/600)` until it is up, migrates and
 serves, and `etl` logs `worker started: a tick now, then hourly at :20 UTC`.
 
-## 5. Check the site
+## 6. Check the site
+
+The address is the last line `up.sh` printed. If you have lost it:
 
 ```bash
-railway domain --service api                  # the address, if you lost it
+railway domain --service api                  # prints the existing one
 curl https://<address>/api/v1/health          # status: ok
 curl https://<address>/api/v1/cities          # one entry per city, once loaded
 ```
 
-(In PowerShell use `Invoke-RestMethod`, not `curl` — PowerShell's `curl` is a
-different command.)
+In PowerShell use `Invoke-RestMethod`, not `curl` — PowerShell's `curl` is a
+different command that does not take these flags.
 
 The map loads straight away and shows a progress bar; there is no data yet.
 
-## 6. Check the right cities are loading
+## 7. Check the right cities are loading
 
 The worker's first tick is what enables them. In `railway logs --service etl`:
 
@@ -221,20 +340,28 @@ Deletes the project, every service, both volumes and all the data. Billing
 stops with it, and Railway cannot undo it.
 
 ```bash
-railway delete --project "$(cat deploy/railway/.project-id)"
+railway delete --project "$(cat deploy/railway/.project-id)" --yes
 rm deploy/railway/.project-id
 ```
+
+In PowerShell: `railway delete --project (Get-Content deploy/railway/.project-id) --yes`.
+Add `--2fa-code 123456` if your account has two-factor authentication.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| `unset RAILWAY_TOKEN: a project token cannot create projects` | A project token is in the environment. Clear it (`unset RAILWAY_TOKEN`, or `Remove-Item Env:RAILWAY_TOKEN`) and use `railway login` |
+| `unset RAILWAY_TOKEN: a project token cannot create projects` | A project token is in the environment. Clear it and use `railway login` |
 | `not logged in to Railway` | `railway login`, or export `RAILWAY_API_TOKEN` |
-| `jq is not installed` | Not part of Git for Windows; `winget install jqlang.jq` and open a new terminal |
+| `jq is not installed` | Not part of Git for Windows and not preinstalled on macOS; see step 1 |
+| `railway: command not found` in Git Bash, but it works in PowerShell | `%APPDATA%\npm` is not on `PATH`. Add it, or just run `railway login` from PowerShell |
+| `railway: command not found` after the install script on macOS/Linux | `~/.railway/bin` is not on `PATH` |
+| npm says `install scripts not yet covered by allowScripts` | The CLI's postinstall is what downloads the binary; see the note in step 1 |
 | `unknown city 'xyz'` | Only the six ids in the table above exist |
+| `--months needs a value` | An option was given with nothing after it |
+| `Railway API: Invalid mount path` | Railway refuses a volume mount path under `/var` (and other system directories). The database volume is at `/db` with `PGDATA=/db/pgdata` for exactly that reason — if you move one, move both. Rerun after fixing; services already created are reused |
 | `railway init failed` with a quota or payment error | The account needs a payment method, or more plan headroom |
-| `api` restarts in a loop, logs `database not ready` for more than ~20 min | `db` failed to start. `railway logs --service db`; a volume that was created but never initialised has to be deleted with its service and redeployed |
+| `api` restarts in a loop, logging `database not ready` for more than ~20 min | `db` failed to start. `railway logs --service db`; a volume created but never initialised has to be deleted with its service and redeployed |
 | The map draws but is empty, `/api/v1/health` reports 0 incidents | Normal before the first load finishes. `railway logs --service etl` shows how far it is |
 | Drive, walk and bike directions say unavailable | Deployed with `--no-routing`, or the `valhalla` build failed. Rerun without the flag and check `railway logs --service valhalla` |
 | A city stays disabled after a rerun | The bootstrap marker; run the `enable` command under "Adding or removing a city" |
@@ -243,16 +370,20 @@ rm deploy/railway/.project-id
 ## What is not verified
 
 The scripts here are a Railway deployment path restored from this repository's
-history (`CLAUDE.md`, section 6) and adapted to the pruned tree; the pieces
-that are new or changed have **not** been run against a live Railway project:
+history (`CLAUDE.md`, section 6) and adapted to the pruned tree. What has and
+has not been exercised:
 
-- City selection, the `--months` flag, argument validation and the variables
-  the script builds were exercised locally against a stand-in CLI.
-- `deploy/railway/fetch-tiles.sh` replaces a tile-download script that the
-  prune removed. Its release lookup, both asset URLs and the checksum file were
+- **Verified against the live Railway API** (2026-12-10, CLI 5.80.2): login,
+  project creation, all four services, both volumes, and the fact that a mount
+  path under `/var` is rejected — which is why the database volume is at `/db`.
+  Every CLI flag and GraphQL operation `up.sh` uses exists in 5.80.2.
+- **Verified locally:** city selection, `--months`, argument validation and the
+  variables the script builds, against a stand-in CLI; `shellcheck` and
+  `bash -n` on every script, in CI.
+- **`deploy/railway/fetch-tiles.sh`** replaces a tile downloader the prune
+  removed. Its release lookup, both asset URLs and the checksum file were
   checked against the live GitHub release (`valhalla-tiles-20261206`); the
-  1.1 GB download and the `valhalla` image build were not run.
-- No `railway` command or GraphQL call in `up.sh` was executed against Railway
-  in this round. They were verified against Railway CLI 5.74.0 and the live
-  GraphQL schema when the script was first written, and are unchanged here
-  except for the removal of its GitHub-source mode.
+  1.1 GB download and the `valhalla` image build itself have not been run.
+- **Not verified on macOS or Linux.** Every command in this document was run on
+  Windows. The script avoids bash 4 features so macOS's bash 3.2 can run it,
+  but that has not been tested on a Mac.

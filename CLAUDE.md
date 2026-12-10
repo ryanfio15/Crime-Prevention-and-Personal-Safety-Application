@@ -252,8 +252,10 @@ depends on it, and the compose deploy is unaffected.
   through Railway's GraphQL API via `railway api`, so `railway login` is the
   only credential.
 - `db.Dockerfile` + `db-init.sh` — the same PostGIS image compose runs, with
-  `PGDATA` in a subdirectory (a fresh Railway volume holds `lost+found`, and
-  `initdb` refuses a non-empty directory) and a first-start script that creates
+  `PGDATA=/db/pgdata` — **not** the image's `/var/lib/postgresql/data`, because
+  Railway refuses a volume mount path under `/var` outright, and a
+  *subdirectory* of the mount because a fresh Railway volume holds `lost+found`
+  and `initdb` refuses a non-empty directory — and a first-start script that creates
   `safety_app`, the non-superuser owner the app connects as. This is the one
   thing the Railway deploy does better than the compose one, where the API is a
   superuser.
@@ -602,6 +604,69 @@ citations is a separate pass across `safety/` and has not been done.
 The running record. **Newest first.** Append an entry whenever you commit or
 push (Rule 0b). An entry says what changed, why, and what a later reader would
 otherwise have to rediscover.
+
+### Fix the Railway mount path, generate the API's domain, document every OS
+
+- **Branch:** `public-profile-and-shared-host-vhost`, on top of `ffc0414`,
+  pushed to `main`.
+- **Scope:** `deploy/railway/up.sh`, `deploy/railway/db.Dockerfile`,
+  `deploy/railway/fetch-tiles.sh`, `railway.md`, this file.
+- **Found by deploying for real**, against Railway with CLI 5.80.2. The entry
+  below shipped without that, and this is what it cost.
+
+**`Invalid mount path` — Railway refuses a volume anywhere under `/var`.** The
+first live run created the project and all four services and then died on
+`volumeCreate` for the database. Probed against the live API: `/var/lib/postgresql/data`,
+`/var/lib/postgresql` and `/var/lib` are all `BAD_USER_INPUT: Invalid mount
+path`; `/data` and `/db` are accepted. The PostGIS image's own data directory
+is therefore unusable as a mount point, whatever it used to be — so the volume
+is at **`/db`** and `db.Dockerfile` sets **`PGDATA=/db/pgdata`**. Those two
+have to agree, and must not be changed on a deployment that already holds data:
+Postgres would `initdb` the new empty directory and silently serve nothing.
+`PGDATA` stays a *subdirectory* of the mount for the original reason — a fresh
+Railway volume contains `lost+found` and `initdb` refuses a non-empty
+directory.
+
+**The domain is generated before the builds, and printed last.** It used to be
+created after all four deploys, so a failed build left the deployment with no
+address at all and the URL was buried mid-screen. `ensure_domain()` now runs
+before the builds (returning an existing domain rather than duplicating it,
+which is what keeps a rerun safe), is retried afterwards if Railway would not
+name a brand-new service yet, and the address is the **last line** the script
+prints — the one line that survives a terminal full of build output.
+`targetPort: 8080` is required on creation: a service with no deployment has
+nothing for Railway to infer the port from.
+
+**macOS and Linux are documented, and the script was hardened for them.**
+`railway.md` now has per-OS install blocks (Homebrew / `railway.com/install.sh`
+/ npm / Scoop, and `apt`/`dnf`/`pacman` for `jq`), a section on how to invoke a
+bash script from PowerShell, Git Bash, or a Unix shell, and the npm
+`allow-scripts` trap that blocks the CLI's postinstall — which is what
+downloads `railway.exe`, so the install looks fine and the binary is missing.
+Two code changes came out of it: **macOS's `/bin/bash` is 3.2**, which under
+`set -u` treats an empty array expansion as an unbound variable, so
+`fetch-tiles.sh` is back to `${auth[@]+"${auth[@]}"}` (it is empty whenever
+`GITHUB_TOKEN` is unset — fine in the Debian build stage, fatal on a Mac); and
+`up.sh` guards options that take a value, which previously exited silently
+through `set -e` when `shift 2` ran out of arguments. Nothing in either script
+needs bash 4.
+
+**Verified live, this round.** Login, project creation, all four services, both
+volumes at the corrected paths, variables, service settings, and the `db` and
+`valhalla` builds — including **the real 1.1 GB tile download inside the image
+build**, which the entry below lists as unverified:
+`fetch-tiles: installed valhalla-tiles-20261206 in /data`, 1,153,536,000 bytes,
+checksums verified, image exported. Every CLI flag and GraphQL operation the
+script uses exists in 5.80.2 (`init`, `link`, `up --ci`, `api --variables
+--compact`, `status --json`, `domain`, `restart`, `ssh`, `delete`).
+
+**Still not verified at the time of this commit.** The `api` and `etl` builds
+were still running, so nothing yet proves the migrations apply on Railway, that
+`/db/pgdata` initialises, that the generated domain serves the site, or that
+the worker's first tick enables `phl,chi` and nothing else. The domain
+restructure and the two hardening changes are in this commit but were **not**
+the code that live run used — it ran the previous version. Nothing in this
+document was executed on macOS or Linux.
 
 ### Deploy to Railway in one command, with the cities as arguments
 
