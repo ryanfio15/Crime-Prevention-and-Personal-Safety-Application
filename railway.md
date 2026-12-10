@@ -373,17 +373,37 @@ The scripts here are a Railway deployment path restored from this repository's
 history (`CLAUDE.md`, section 6) and adapted to the pruned tree. What has and
 has not been exercised:
 
-- **Verified against the live Railway API** (2026-12-10, CLI 5.80.2): login,
-  project creation, all four services, both volumes, and the fact that a mount
-  path under `/var` is rejected — which is why the database volume is at `/db`.
-  Every CLI flag and GraphQL operation `up.sh` uses exists in 5.80.2.
-- **Verified locally:** city selection, `--months`, argument validation and the
-  variables the script builds, against a stand-in CLI; `shellcheck` and
-  `bash -n` on every script, in CI.
-- **`deploy/railway/fetch-tiles.sh`** replaces a tile downloader the prune
-  removed. Its release lookup, both asset URLs and the checksum file were
-  checked against the live GitHub release (`valhalla-tiles-20261206`); the
-  1.1 GB download and the `valhalla` image build itself have not been run.
+**A full deployment was run and came up** — 2026-12-10, CLI 5.80.2,
+`up.sh phl chi`. All four services deployed, the `valhalla` image built with
+the real 1.1 GB tile download (`valhalla-tiles-20261206`, checksums verified),
+the generated domain served, and roughly 25 minutes after the worker started:
+
+| Check | Result |
+|---|---|
+| `/api/v1/health` | 200 in 0.29 s, 378,353 incidents |
+| `GET /` | 200, 27,613 B |
+| `/api/v1/cities` | `chi` 226,493 and `phl` 151,860, a full year each — and no other city loading |
+| `/api/v1/cells?city=phl&resolution=8` | 200, 475,870 B in 0.32 s |
+| `/api/v1/directions/status` | all four modes available |
+| `POST /api/v1/directions` (walk) | 3 routes, each with its safety `activity` block |
+| `POST /api/v1/geocode` | "City Hall, Philadelphia" resolved |
+
+So the database volume initialises at `/db/pgdata`, the 24 migrations apply,
+the domain works, routing answers from the baked-in tiles, and the city subset
+holds. "About an hour per city" above is conservative — two cities took well
+under that.
+
+What is still open:
+
 - **Not verified on macOS or Linux.** Every command in this document was run on
   Windows. The script avoids bash 4 features so macOS's bash 3.2 can run it,
-  but that has not been tested on a Mac.
+  and the two places that would have broken there are fixed, but no Mac or
+  Linux machine has run it.
+- **Not yet observed on a live deployment:** the retention prune, the daily
+  time-of-day rebuild, and a second day's incremental tick. Those are hours and
+  a day out from a first load.
+- **Do not edit `up.sh` while it is running.** Bash reads a script
+  incrementally, so an edit mid-run makes it resume inside whatever text moved,
+  and it dies with something like `line 441: not: command not found`. The
+  builds already handed to Railway are unaffected; rerun the script, or
+  `--config-only` if the builds were done.

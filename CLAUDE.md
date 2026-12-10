@@ -660,13 +660,44 @@ checksums verified, image exported. Every CLI flag and GraphQL operation the
 script uses exists in 5.80.2 (`init`, `link`, `up --ci`, `api --variables
 --compact`, `status --json`, `domain`, `restart`, `ssh`, `delete`).
 
-**Still not verified at the time of this commit.** The `api` and `etl` builds
-were still running, so nothing yet proves the migrations apply on Railway, that
-`/db/pgdata` initialises, that the generated domain serves the site, or that
-the worker's first tick enables `phl,chi` and nothing else. The domain
-restructure and the two hardening changes are in this commit but were **not**
-the code that live run used — it ran the previous version. Nothing in this
-document was executed on macOS or Linux.
+**The deployment then came up, and everything above is now proven.** Measured
+against the live site about 25 minutes after the `etl` service started, at the
+generated domain (`api-production-6a730129.up.railway.app`, shape
+`api-production-<id>.up.railway.app`):
+
+| Check | Result |
+|---|---|
+| `/api/v1/health` | 200 in 0.29 s, `status: ok`, **378,353 incidents** |
+| `GET /` | 200, 27,613 B — the UI |
+| `/api/v1/cities` | `chi` 226,493 (902 r8 / 5,872 r9, 2025-12-10 → 2026-12-02), `phl` 151,860 (549 / 3,593, → 2026-12-09) — **those two and nothing else** |
+| `/api/v1/cells?city=phl&resolution=8` | 200, 475,870 B in 0.32 s |
+| `/api/v1/directions/status` | all four modes `available: true` |
+| `POST /api/v1/directions` walk | 3 routes, each with its `activity` block (violent `mean_ratio` 0.977, `peak_ratio` 2.94) |
+| `POST /api/v1/geocode` | "City Hall, Philadelphia" → 39.953129, -75.164202 |
+
+So: `/db/pgdata` initialises on a Railway volume, the 24 migrations apply as
+`safety_app`, the generated domain serves, Valhalla answers over the private
+network with the baked-in tiles, and the activity annotation proves the gold
+layer built. **`SHARD_CITIES` does what it was added for** — `phl` and `chi`
+are enabled and the other four, including the `phl` row migration 006 leaves
+on, are not loading. One thing to recalibrate: a full year of *two* cities
+landed in well under an hour, so `railway.md`'s "about an hour per city" is
+conservative rather than wrong.
+
+**One self-inflicted failure worth not repeating.** That run exited **127**
+with `up.sh: line 441: not: command not found`. Nothing was wrong with the
+script: **the file was edited while it was running.** Bash reads a script
+incrementally from a byte offset, so the edits moved the text under it and it
+resumed parsing in the middle of a comment. All four builds had already
+completed; only the closing domain-and-summary stage was lost, and
+`up.sh --config-only` (which skips the builds) finished the job and created the
+domain. Do not edit a shell script that is mid-run — copy it, or wait.
+
+**Still not verified.** Nothing in `railway.md` was executed on macOS or
+Linux. The two bash-3.2 hardening changes are reasoned, not tested on a Mac.
+The retention prune, the hourly time-of-day layers and a second day's
+incremental tick have not been observed on this deployment yet — they are
+hours and a day away respectively.
 
 ### Deploy to Railway in one command, with the cities as arguments
 
